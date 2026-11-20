@@ -958,6 +958,14 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("interlocking_depth", use_beam_interlocking);
     toggle_line("interlocking_boundary_avoidance", use_beam_interlocking);
 
+    // Snapmaker: contact-face layer interlocking.
+    const bool use_layer_interlocking = config->has("layer_interlocking_enable") && config->opt_bool("layer_interlocking_enable");
+    toggle_line("layer_interlocking_distance", use_layer_interlocking);
+    toggle_line("layer_interlocking_extension", use_layer_interlocking);
+    toggle_line("layer_interlocking_layer_count", use_layer_interlocking);
+    // The per-object switch stays visible and editable even while the master switch is off, so an
+    // object can be opted out before the feature is enabled; the flag has no effect until then.
+
     bool lattice_options = config->opt_enum<InfillPattern>("sparse_infill_pattern") == InfillPattern::ipLateralLattice;
     for (auto el : { "lateral_lattice_angle_1", "lateral_lattice_angle_2"})
         toggle_line(el, lattice_options);

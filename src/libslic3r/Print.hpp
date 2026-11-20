@@ -551,6 +551,9 @@ public:
     PrintBase::ApplyStatus  set_instances(PrintInstances &&instances);
     // Invalidates the step, and its depending steps in PrintObject and Print.
     bool                    invalidate_step(PrintObjectStep step);
+    // Same as invalidate_step(), but does not cancel the running background processing.
+    // Used from Print::process() (worker thread) to re-run dependent objects' steps.
+    bool                    invalidate_step_without_cancel(PrintObjectStep step);
     // Invalidates all PrintObject and Print steps.
     bool                    invalidate_all_steps();
     // Invalidate steps based on a set of parameters changed.

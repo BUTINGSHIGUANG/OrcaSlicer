@@ -1,0 +1,535 @@
+// Contact-face layer interlocking: plate-level stage behind the "layer_interlocking_*" options.
+//
+// The stage works on the pristine per-layer slices of the participating printing regions (the
+// smallest bodies of an object, i.e. its parts/volumes) and stores its result as a small overlay on
+// each Layer (see LayerInterlockingDelta). The overlay is re-applied on top of
+// LayerRegion::raw_slices whenever the untyped slices are restored, so walls and infill both see it
+// while the pristine slices stay available for the next planning run.
+//
+// A participant is one printing region, so separate objects as well as the parts of a single object
+// are covered. Each region may opt out individually.
+
+#include "LayerInterlocking.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include <boost/log/trivial.hpp>
+
+#include "ClipperUtils.hpp"
+#include "Layer.hpp"
+#include "Print.hpp"
+
+namespace Slic3r {
+namespace LayerInterlocking {
+namespace {
+
+// Smallest tongue feature that is still printable, in mm. Used when the local extrusion width is unknown.
+constexpr double MIN_FEATURE_MM = 0.4;
+// Two layers take part in a contact only when their Z ranges match at least this well.
+constexpr double LAYER_MATCH_OVERLAP = 0.75;
+
+struct Settings
+{
+    coord_t distance { 0 };
+    coord_t extension { 0 };
+    int     layers_per_side { 1 };
+};
+
+// One printing region (part) of one PrintObject.
+struct Body
+{
+    PrintObject *object { nullptr };
+    // Index into Layer::regions() and PrintObject::printing_region().
+    int          region_index { -1 };
+    // Plate position of the object's single instance.
+    Point        shift;
+    // Plate bounding box of the whole object, already inflated by the contact distance.
+    BoundingBox  bbox;
+};
+
+// Local frame of one contact band: its dominant direction (axis) and the extents of the band along
+// the axis (t) and its normal (n).
+struct ZoneFrame
+{
+    Vec2d  center { 0., 0. };
+    Vec2d  axis { 1., 0. };
+    double t_min { 0. };
+    double t_max { 0. };
+    double n_min { 0. };
+    double n_max { 0. };
+};
+
+bool bbox_overlaps(const BoundingBox &a, const BoundingBox &b)
+{
+    if (! a.defined || ! b.defined)
+        return false;
+    return a.min.x() <= b.max.x() && b.min.x() <= a.max.x() &&
+           a.min.y() <= b.max.y() && b.min.y() <= a.max.y();
+}
+
+// Number of layers and the layer accessor of the object the body belongs to.
+size_t body_layer_count(const Body &body) { return body.object->layer_count(); }
+
+Layer *body_layer(const Body &body, size_t layer_index)
+{
+    return body.object->get_layer(int(layer_index));
+}
+
+bool body_has_layer_region(const Body &body, const Layer &layer)
+{
+    return body.region_index >= 0 && body.region_index < int(layer.regions().size());
+}
+
+// Pristine slices of the region on this layer, in plate coordinates.
+ExPolygons body_slices(const Body &body, const Layer &layer)
+{
+    ExPolygons slices;
+    if (! body_has_layer_region(body, layer))
+        return slices;
+    slices = layer.get_region(body.region_index)->raw_slices;
+    translate(slices, body.shift);
+    return slices;
+}
+
+// Outer wall thickness of one region: the thicker of the regions involved decides how much of the
+// contact band is kept free at its ends. Derived from the real perimeter flow width and wall count.
+coord_t region_wall_protection(const Layer &layer, const Body &body)
+{
+    if (! body_has_layer_region(body, layer))
+        return 0;
+    const LayerRegion *region = layer.get_region(body.region_index);
+    const int loops = region->region().config().wall_loops.value;
+    if (loops <= 0)
+        return 0;
+    try {
+        const double width = region->flow(frExternalPerimeter).width();
+        if (width > 0.)
+            return coord_t(scale_(loops * width));
+    } catch (const std::exception &) {
+    }
+    return 0;
+}
+
+// Width of one printed line of this region, used as the smallest printable tongue feature.
+coord_t region_min_width(const Layer &layer, const Body &body)
+{
+    double mm = 0.;
+    if (body_has_layer_region(body, layer)) {
+        try {
+            const double width = layer.get_region(body.region_index)->flow(frExternalPerimeter).width();
+            if (width > 0.)
+                mm = width;
+        } catch (const std::exception &) {
+        }
+    }
+    if (mm <= 0.)
+        mm = MIN_FEATURE_MM;
+    return coord_t(scale_(mm));
+}
+
+// Principal direction and extents of a contact band.
+bool zone_frame(const ExPolygon &zone, ZoneFrame &frame)
+{
+    double sum_x = 0., sum_y = 0.;
+    size_t count = 0;
+    auto accumulate = [&sum_x, &sum_y, &count](const Polygon &polygon) {
+        for (const Point &point : polygon.points) {
+            sum_x += double(point.x());
+            sum_y += double(point.y());
+            ++count;
+        }
+    };
+    accumulate(zone.contour);
+    for (const Polygon &hole : zone.holes)
+        accumulate(hole);
+    if (count < 3)
+        return false;
+
+    const double cx = sum_x / double(count);
+    const double cy = sum_y / double(count);
+    double cxx = 0., cxy = 0., cyy = 0.;
+    auto accumulate_covariance = [&cx, &cy, &cxx, &cxy, &cyy](const Polygon &polygon) {
+        for (const Point &point : polygon.points) {
+            const double dx = double(point.x()) - cx;
+            const double dy = double(point.y()) - cy;
+            cxx += dx * dx;
+            cxy += dx * dy;
+            cyy += dy * dy;
+        }
+    };
+    accumulate_covariance(zone.contour);
+    for (const Polygon &hole : zone.holes)
+        accumulate_covariance(hole);
+
+    const double angle = 0.5 * std::atan2(2. * cxy, cxx - cyy);
+    frame.center      = Vec2d(cx, cy);
+    frame.axis        = Vec2d(std::cos(angle), std::sin(angle));
+    const Vec2d normal(-frame.axis.y(), frame.axis.x());
+
+    frame.t_min = frame.n_min = std::numeric_limits<double>::max();
+    frame.t_max = frame.n_max = -std::numeric_limits<double>::max();
+    auto project = [&frame, &normal](const Polygon &polygon) {
+        for (const Point &point : polygon.points) {
+            const double dx = double(point.x()) - frame.center.x();
+            const double dy = double(point.y()) - frame.center.y();
+            const double t = dx * frame.axis.x() + dy * frame.axis.y();
+            const double n = dx * normal.x() + dy * normal.y();
+            frame.t_min = std::min(frame.t_min, t);
+            frame.t_max = std::max(frame.t_max, t);
+            frame.n_min = std::min(frame.n_min, n);
+            frame.n_max = std::max(frame.n_max, n);
+        }
+    };
+    project(zone.contour);
+    for (const Polygon &hole : zone.holes)
+        project(hole);
+    return frame.t_max > frame.t_min;
+}
+
+// Rectangle around the trimmed contact interval, used to keep the tongue inside the contact band.
+Polygon make_slab(const ZoneFrame &frame, double t0, double t1, double n0, double n1)
+{
+    const Vec2d normal(-frame.axis.y(), frame.axis.x());
+    auto point = [&frame, &normal](double t, double n) {
+        const Vec2d p = frame.center + frame.axis * t + normal * n;
+        return Point(coord_t(std::llround(p.x())), coord_t(std::llround(p.y())));
+    };
+    Polygon slab;
+    slab.points.reserve(4);
+    slab.points.emplace_back(point(t0, n0));
+    slab.points.emplace_back(point(t1, n0));
+    slab.points.emplace_back(point(t1, n1));
+    slab.points.emplace_back(point(t0, n1));
+    return slab;
+}
+
+// Tongue of the owner that reaches into the receiver across one contact band.
+//
+// The sweep starts on the owner boundary and reaches `extension` outward, but only the part inside
+// the receiver's original solid and inside the air gap of the contact band is kept: free air outside
+// the band is never filled, and the tongue never pokes out of the receiver's far side.
+ExPolygons make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPolygon &zone,
+                       const Settings &settings, coord_t protection, coord_t min_width)
+{
+    ZoneFrame frame;
+    if (! zone_frame(zone, frame))
+        return {};
+
+    // Wall protection at both ends of the contact band.
+    if (frame.t_max - frame.t_min - 2. * double(protection) < double(min_width))
+        return {};
+    const double t0 = frame.t_min + double(protection);
+    const double t1 = frame.t_max - double(protection);
+    if (t1 <= t0)
+        return {};
+
+    const double  margin = double(settings.extension) + double(min_width);
+    ExPolygons    slab { ExPolygon(make_slab(frame, t0, t1, frame.n_min - margin, frame.n_max + margin)) };
+    ExPolygons    candidate = intersection_ex(offset_ex(owner, float(settings.extension)), slab);
+    if (candidate.empty())
+        return {};
+
+    // Receiver solid plus the air of the contact band (the gap the tongue has to cross).
+    ExPolygons zone_air = diff_ex(zone, owner);
+    zone_air            = diff_ex(zone_air, receiver);
+    ExPolygons allowed  = union_ex(receiver, zone_air);
+
+    ExPolygons tongue = intersection_ex(candidate, allowed);
+    if (tongue.empty())
+        return {};
+
+    // Drop sub-line-width slivers at the tapering ends of the band instead of printing wedges.
+    tongue = opening_ex(tongue, float(std::max<coord_t>(1, min_width / 2)));
+    if (tongue.empty())
+        return {};
+
+    // Keep only the pieces that are still rooted on the owner: a piece that the opening cut loose
+    // would be printed as an island floating in the gap.
+    const ExPolygons owner_near = offset_ex(owner, float(std::max<coord_t>(1, min_width)));
+    ExPolygons     attached;
+    attached.reserve(tongue.size());
+    for (ExPolygon &piece : tongue)
+        if (! intersection_ex(piece, owner_near).empty())
+            attached.emplace_back(std::move(piece));
+    tongue = std::move(attached);
+    if (tongue.empty())
+        return {};
+
+    const double min_area = double(min_width) * double(std::max<coord_t>(min_width, settings.extension / 2));
+    if (area(tongue) < min_area)
+        return {};
+    return tongue;
+}
+
+// Remember the pristine lslices of a layer that is modified for the first time, when they cannot be
+// reconstructed from the region raw slices (elephant foot compensation stores uncompensated slices).
+void capture_base_lslices(Layer &layer)
+{
+    LayerInterlockingDelta &delta = layer.layer_interlocking;
+    if (! delta.base_lslices.empty() || ! delta.empty())
+        return;
+    ExPolygons reconstructed;
+    if (layer.regions().size() == 1) {
+        reconstructed = layer.regions().front()->raw_slices;
+    } else {
+        Polygons polygons;
+        for (const LayerRegion *region : layer.regions())
+            polygons_append(polygons, to_polygons(region->raw_slices));
+        reconstructed = union_safety_offset_ex(polygons);
+    }
+
+    ExPolygons difference = diff_ex(layer.lslices, reconstructed);
+    expolygons_append(difference, diff_ex(reconstructed, layer.lslices));
+    const double epsilon_length = double(scale_(0.01));
+    if (area(difference) > epsilon_length * epsilon_length)
+        delta.base_lslices = layer.lslices;
+}
+
+void add_tongue(Layer &owner_layer, int owner_region, ExPolygons tongue)
+{
+    capture_base_lslices(owner_layer);
+    LayerInterlockingDelta::Addition addition;
+    addition.region_index = owner_region;
+    addition.polygons     = std::move(tongue);
+    owner_layer.layer_interlocking.additions.emplace_back(std::move(addition));
+}
+
+void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal)
+{
+    capture_base_lslices(receiver_layer);
+    LayerInterlockingDelta::Removal entry;
+    entry.region_index = receiver_region;
+    entry.polygons     = std::move(removal);
+    receiver_layer.layer_interlocking.removals.emplace_back(std::move(entry));
+}
+
+// Matching layers of two objects, by overlapping Z range and similar layer height.
+std::vector<std::pair<size_t, size_t>> match_layers(const PrintObject &a, const PrintObject &b)
+{
+    std::vector<std::pair<size_t, size_t>> matched;
+    size_t i = 0, j = 0;
+    while (i < a.layer_count() && j < b.layer_count()) {
+        const Layer &la = *a.get_layer(int(i));
+        const Layer &lb = *b.get_layer(int(j));
+        const double min_height = std::min(la.height, lb.height);
+        const double overlap    = std::min(la.print_z, lb.print_z) - std::max(la.bottom_z(), lb.bottom_z());
+        if (min_height > 0. && overlap >= LAYER_MATCH_OVERLAP * min_height &&
+            std::abs(la.height - lb.height) <= 0.25 * min_height) {
+            matched.emplace_back(i, j);
+            ++i;
+            ++j;
+        } else if (la.print_z < lb.print_z)
+            ++i;
+        else
+            ++j;
+    }
+    return matched;
+}
+
+} // namespace
+
+bool apply(Print &print, const std::function<void()> &throw_if_canceled)
+{
+    const PrintConfig &config = print.config();
+    if (! config.layer_interlocking_enable.value)
+        return false;
+
+    // The alternating tongues rely on both bodies being printed side by side on the same layer.
+    if (config.print_sequence.value == PrintSequence::ByObject) {
+        BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: skipped, objects are printed sequentially.";
+        return false;
+    }
+
+    Settings settings;
+    settings.distance        = coord_t(scale_(std::max(0., config.layer_interlocking_distance.value)));
+    settings.extension       = coord_t(scale_(std::max(0., config.layer_interlocking_extension.value)));
+    settings.layers_per_side = std::max(1, config.layer_interlocking_layer_count.value);
+    if (settings.extension <= 0) {
+        BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: the extension length must be positive, skipped.";
+        return false;
+    }
+
+    std::vector<Body> bodies;
+    for (PrintObject *object : print.objects_mutable()) {
+        if (object->config().interlocking_beam.value) {
+            BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: object " << object->model_object()->name
+                                       << " uses beam interlocking, skipped.";
+            continue;
+        }
+        if (object->instances().size() != 1) {
+            BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: object " << object->model_object()->name
+                                       << " has " << object->instances().size()
+                                       << " instances; only single-instance objects are supported, skipped.";
+            continue;
+        }
+        if (object->layer_count() == 0)
+            continue;
+
+        const Point shift = object->instances().front().shift_without_plate_offset();
+        BoundingBox bbox  = object->bounding_box();
+        bbox.translate(shift);
+        bbox.offset(coordf_t(settings.distance));
+
+        const size_t region_count = std::min<size_t>(object->num_printing_regions(), object->layer_count() > 0 ? object->get_layer(0)->regions().size() : 0);
+        for (size_t region_index = 0; region_index < region_count; ++ region_index) {
+            // Every part (printing region) opts in individually.
+            if (! object->printing_region(region_index).config().layer_interlocking_participate.value)
+                continue;
+            Body body;
+            body.object       = object;
+            body.region_index = int(region_index);
+            body.shift        = shift;
+            body.bbox         = bbox;
+            bodies.push_back(body);
+        }
+    }
+    if (bodies.size() < 2)
+        return false;
+
+    // Stable order by (object ID, region index): the phase of every pair must not depend on
+    // traversal order.
+    std::sort(bodies.begin(), bodies.end(), [](const Body &lhs, const Body &rhs) {
+        return lhs.object->get_id() != rhs.object->get_id() ?
+            lhs.object->get_id() < rhs.object->get_id() : lhs.region_index < rhs.region_index;
+    });
+
+    // Plan from the pristine slices every time. Removing the previous overlay first makes the stage
+    // idempotent: disabling and re-enabling the feature never accumulates material. Every object is
+    // reset, not only the current participants: a part that just opted out or whose partner was
+    // deleted must not keep tongues into a body that no longer takes part.
+    for (PrintObject *object : print.objects_mutable()) {
+        for (Layer *layer : object->layers())
+            if (! layer->layer_interlocking.empty())
+                layer->reset_layer_interlocking_overlay();
+    }
+
+    size_t tongue_count       = 0;
+    size_t layer_count        = 0;
+    size_t pair_count         = 0;
+    size_t overlapping_layers = 0;
+    // A zero contact distance still has to join contours that touch exactly; one scaled epsilon of
+    // tolerance keeps that case working while behaving like "touching only".
+    const coord_t detect_distance = std::max<coord_t>(settings.distance, coord_t(SCALED_EPSILON));
+
+    for (size_t first = 0; first + 1 < bodies.size(); ++ first) {
+        for (size_t second = first + 1; second < bodies.size(); ++ second) {
+            Body &body_a = bodies[first];
+            Body &body_b = bodies[second];
+            const bool same_object = body_a.object == body_b.object;
+            if (! same_object && ! bbox_overlaps(body_a.bbox, body_b.bbox))
+                continue;
+
+            // Layers to compare: the same layer for parts of one object, matched layers otherwise.
+            std::vector<std::pair<size_t, size_t>> matched;
+            if (same_object) {
+                matched.reserve(body_layer_count(body_a));
+                for (size_t layer_index = 0; layer_index < body_layer_count(body_a); ++ layer_index)
+                    matched.emplace_back(layer_index, layer_index);
+            } else {
+                matched = match_layers(*body_a.object, *body_b.object);
+            }
+            if (matched.empty())
+                continue;
+
+            bool pair_used  = false;
+            int  contact_run = 0;
+            for (const std::pair<size_t, size_t> &layer_pair : matched) {
+                throw_if_canceled();
+                Layer &layer_a = *body_layer(body_a, layer_pair.first);
+                Layer &layer_b = *body_layer(body_b, layer_pair.second);
+                ExPolygons slices_a = body_slices(body_a, layer_a);
+                ExPolygons slices_b = body_slices(body_b, layer_b);
+                if (slices_a.empty() || slices_b.empty()) {
+                    contact_run = 0;
+                    continue;
+                }
+
+                const BoundingBox bbox_a = get_extents(slices_a);
+                const BoundingBox bbox_b = get_extents(slices_b);
+                if (! bbox_overlaps(bbox_a.inflated(coordf_t(detect_distance)), bbox_b)) {
+                    contact_run = 0;
+                    continue;
+                }
+
+                ExPolygons contact = intersection_ex(offset_ex(slices_a, float(detect_distance)),
+                                                     offset_ex(slices_b, float(detect_distance)));
+                if (contact.empty()) {
+                    contact_run = 0;
+                    continue;
+                }
+
+                // Already overlapping bodies are a modelling error for this feature: the receiver
+                // keeps material inside the owner and any boundary of the cut would cross the
+                // owner's walls. Leave such layers untouched.
+                const ExPolygons overlap  = intersection_ex(slices_a, slices_b);
+                const double     eps_area = double(scale_(0.02)) * double(scale_(0.02));
+                if (area(overlap) > eps_area) {
+                    ++overlapping_layers;
+                    contact_run = 0;
+                    continue;
+                }
+
+                const bool a_owns = ((contact_run / settings.layers_per_side) % 2) == 0;
+                ++contact_run;
+
+                const coord_t protection = std::max(region_wall_protection(layer_a, body_a), region_wall_protection(layer_b, body_b));
+                const coord_t min_width  = std::max(region_min_width(layer_a, body_a), region_min_width(layer_b, body_b));
+
+                Body  &owner       = a_owns ? body_a : body_b;
+                Body  &receiver    = a_owns ? body_b : body_a;
+                Layer &owner_layer = a_owns ? layer_a : layer_b;
+                Layer &recv_layer  = a_owns ? layer_b : layer_a;
+                const ExPolygons &owner_world    = a_owns ? slices_a : slices_b;
+                const ExPolygons &receiver_world = a_owns ? slices_b : slices_a;
+
+                for (const ExPolygon &zone : contact) {
+                    ExPolygons tongue = make_tongue(owner_world, receiver_world, zone, settings, protection, min_width);
+                    if (tongue.empty())
+                        continue;
+
+                    ExPolygons owner_tongue  = tongue;
+                    ExPolygons receiver_loss = tongue;
+                    translate(owner_tongue, Point(-owner.shift.x(), -owner.shift.y()));
+                    translate(receiver_loss, Point(-receiver.shift.x(), -receiver.shift.y()));
+
+                    add_tongue(owner_layer, owner.region_index, std::move(owner_tongue));
+                    add_removal(recv_layer, receiver.region_index, std::move(receiver_loss));
+                    ++tongue_count;
+                    pair_used = true;
+                }
+            }
+            if (pair_used)
+                ++pair_count;
+        }
+    }
+
+    if (overlapping_layers > 0)
+        BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: skipped " << overlapping_layers
+                                   << " layers where the bodies already overlap.";
+
+    if (tongue_count == 0)
+        return false;
+
+    // Rewrite lslices and the region slices of every modified layer from the pristine slices plus
+    // the new overlay.
+    for (PrintObject *object : print.objects_mutable()) {
+        for (Layer *layer : object->layers()) {
+            if (! layer->layer_interlocking.empty()) {
+                layer->apply_layer_interlocking_overlay();
+                ++layer_count;
+            }
+        }
+    }
+
+    BOOST_LOG_TRIVIAL(info) << "Layer interlocking: " << tongue_count << " tongues on " << layer_count
+                            << " layers between " << pair_count << " region pairs.";
+    return true;
+}
+
+} // namespace LayerInterlocking
+} // namespace Slic3r

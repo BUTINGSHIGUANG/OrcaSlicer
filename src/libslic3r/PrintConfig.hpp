@@ -1057,6 +1057,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionString,               sparse_infill_rotate_template))
     ((ConfigOptionPercent,              sparse_infill_density))
     ((ConfigOptionEnum<InfillPattern>,  sparse_infill_pattern))
+    // Snapmaker: contact-face layer interlocking (per-region / per-part participation switch).
+    ((ConfigOptionBool,                 layer_interlocking_participate))
     ((ConfigOptionFloat,                lateral_lattice_angle_1))
     ((ConfigOptionFloat,                lateral_lattice_angle_2))
     ((ConfigOptionFloat,                infill_overhang_angle))
@@ -1370,6 +1372,11 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     //BBS
     ((ConfigOptionInts,               additional_cooling_fan_speed))
     ((ConfigOptionBool,               reduce_crossing_wall))
+    // Snapmaker: contact-face layer interlocking between objects on the same plate.
+    ((ConfigOptionBool,               layer_interlocking_enable))
+    ((ConfigOptionFloat,              layer_interlocking_distance))
+    ((ConfigOptionFloat,              layer_interlocking_extension))
+    ((ConfigOptionInt,                layer_interlocking_layer_count))
     ((ConfigOptionFloatOrPercent,     max_travel_detour_distance))
     ((ConfigOptionPoints,             printable_area))
     //BBS: add bed_exclude_area

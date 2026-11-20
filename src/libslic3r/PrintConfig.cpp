@@ -3609,6 +3609,45 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionInt(2));
 
+    // Snapmaker: contact-face layer interlocking between objects on the same plate.
+    def           = this->add("layer_interlocking_enable", coBool);
+    def->label    = L("Contact face interlocking");
+    def->tooltip  = L("Interlock adjacent bodies layer by layer: on every contact face one body grows a tongue into the other one, and the ownership of the contact volume alternates after the configured number of layers. Bodies are the parts of the objects on the same plate; each part can opt out individually. Sequential printing is not supported.");
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def           = this->add("layer_interlocking_distance", coFloat);
+    def->label    = L("Contact face distance");
+    def->tooltip  = L("Two objects are joined when the gap between their contours is not larger than this distance. Zero joins only exactly touching objects; objects that already overlap are left untouched.");
+    def->sidetext = "mm";	// millimeters, don't need translation
+    def->min      = 0;
+    def->max      = 5;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionFloat(0.2));
+
+    def           = this->add("layer_interlocking_extension", coFloat);
+    def->label    = L("Tongue extension");
+    def->tooltip  = L("Total length of the tongue, measured from the boundary of the object that grows it. The tongue first crosses the gap and then reaches this value minus the measured gap into the other object.");
+    def->sidetext = "mm";	// millimeters, don't need translation
+    def->min      = 0.01;
+    def->max      = 20;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionFloat(1.0));
+
+    def           = this->add("layer_interlocking_layer_count", coInt);
+    def->label    = L("Layers per side");
+    def->tooltip  = L("Number of consecutive layers one object owns the contact volume before the direction swaps.");
+    def->min      = 1;
+    def->max      = 100;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def           = this->add("layer_interlocking_participate", coBool);
+    def->label    = L("Participate in contact face interlocking");
+    def->tooltip  = L("When enabled, this part takes part in the contact face interlocking with the other parts and objects on the plate. Disabled parts neither grow nor accept tongues. On the object row this switch applies to all of its parts.");
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionBool(true));
+
     // ORCA: special flag for flow rate calibration
     def           = this->add("calib_flowrate_topinfill_special_order", coBool);
     def->mode     = comDevelop;

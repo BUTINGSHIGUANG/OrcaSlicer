@@ -5111,7 +5111,13 @@ int CLI::run(int argc, char **argv)
                                 const PrintConfig& print_config = print_fff->config();
                                 Model::setExtruderParams(m_print_config, filament_count);
                                 Model::setPrintSpeedTable(m_print_config, print_config);
-                                if (load_slicedata) {
+                                // Snapmaker: contact-face interlocking depends on the relative position of all
+                                // objects on the plate, so a slice cache from another plate layout (or produced
+                                // without the feature) cannot be reused while it is enabled.
+                                const bool load_slicedata_this_plate = load_slicedata && !print_config.layer_interlocking_enable.value;
+                                if (load_slicedata && !load_slicedata_this_plate)
+                                    BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ": layer interlocking is enabled, ignoring the slice cache.";
+                                if (load_slicedata_this_plate) {
                                     std::string plate_dir = load_slice_data_dir+"/"+std::to_string(index+1);
                                     int ret = print->load_cached_data(plate_dir);
                                     if (ret) {
@@ -5217,17 +5223,23 @@ int CLI::run(int argc, char **argv)
                                 }
 #endif
                                 if (export_slicedata) {
-                                    BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ":will export Slicing data to " << export_slice_data_dir;
-                                    std::string plate_dir = export_slice_data_dir+"/"+std::to_string(index+1);
-                                    bool with_space = (get_logging_level() >= 4)?true:false;
-                                    int ret = print->export_cached_data(plate_dir, with_space);
-                                    if (ret) {
-                                        BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": export Slicing data error, ret=" << ret;
-                                        export_slicedata_error = true;
-                                        if (fs::exists(plate_dir))
-                                            fs::remove_all(plate_dir);
-                                        record_exit_reson(outfile_dir, ret, index+1, cli_errors[ret], sliced_info);
-                                        flush_and_exit(ret);
+                                    if (print_config.layer_interlocking_enable.value) {
+                                        // The cached layer data would contain the planned tongues; loading it back
+                                        // later (with the feature off) would print them. Refuse to export it.
+                                        BOOST_LOG_TRIVIAL(warning) << "plate "<< index+1<< ": layer interlocking is enabled, slicing data export is skipped.";
+                                    } else {
+                                        BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ":will export Slicing data to " << export_slice_data_dir;
+                                        std::string plate_dir = export_slice_data_dir+"/"+std::to_string(index+1);
+                                        bool with_space = (get_logging_level() >= 4)?true:false;
+                                        int ret = print->export_cached_data(plate_dir, with_space);
+                                        if (ret) {
+                                            BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": export Slicing data error, ret=" << ret;
+                                            export_slicedata_error = true;
+                                            if (fs::exists(plate_dir))
+                                                fs::remove_all(plate_dir);
+                                            record_exit_reson(outfile_dir, ret, index+1, cli_errors[ret], sliced_info);
+                                            flush_and_exit(ret);
+                                        }
                                     }
                                 }
                                 end_time = (long long)Slic3r::Utils::get_current_time_utc();

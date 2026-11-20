@@ -2784,6 +2784,15 @@ void TabPrint::build()
         optgroup->append_single_option_line("alternate_extra_wall", "strength_settings_walls#alternate-extra-wall");
         optgroup->append_single_option_line("detect_thin_wall", "strength_settings_walls#detect-thin-wall");
 
+        // Snapmaker: contact-face layer interlocking between objects on the same plate.
+        optgroup = page->new_optgroup(L("Contact face interlocking"), L"param_wall");
+        optgroup->append_single_option_line("layer_interlocking_enable");
+        optgroup->append_single_option_line("layer_interlocking_distance");
+        optgroup->append_single_option_line("layer_interlocking_extension");
+        optgroup->append_single_option_line("layer_interlocking_layer_count");
+        if (m_type == Preset::TYPE_MODEL)
+            optgroup->append_single_option_line("layer_interlocking_participate");
+
         optgroup = page->new_optgroup(L("Top/bottom shells"), L"param_shell");
         optgroup->append_single_option_line("top_surface_pattern", "fill-patterns#Infill of the top surface and bottom surface");
         optgroup->append_single_option_line("top_shell_layers");
@@ -3363,6 +3372,9 @@ void TabPrintModel::build()
             optgroup->append_single_option_line("sparse_infill_density", "strength_settings_infill#sparse-infill-density");
             optgroup->append_single_option_line("wall_loops", "strength_settings_walls");
             optgroup->append_single_option_line("enable_support", "support_settings_support");
+            // Snapmaker: the per-object switch is shown on the first page of the object tab.
+            if (has_key("layer_interlocking_participate"))
+                optgroup->append_single_option_line("layer_interlocking_participate");
     m_pages.pop_back();
     m_pages.insert(m_pages.begin(), page);
 

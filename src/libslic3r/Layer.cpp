@@ -123,11 +123,44 @@ void Layer::backup_untyped_slices()
     }
 }
 
+// Region slices with the contact-face interlocking overlay applied on top of the pristine raw slices.
+static void interlocked_region_slices(const Layer &layer, size_t region_index, const LayerRegion &layerm, ExPolygons &out)
+{
+    out = layerm.raw_slices;
+    if (layer.layer_interlocking.empty())
+        return;
+    bool added = false;
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
+        if (addition.region_index == int(region_index)) {
+            expolygons_append(out, addition.polygons);
+            added = true;
+        }
+    // The tongue overlaps the pristine slices; merge them, otherwise the perimeter generator would
+    // see two overlapping islands and build a second wall inside the object.
+    if (added)
+        out = union_ex(out);
+
+    ExPolygons removed;
+    for (const LayerInterlockingDelta::Removal &removal : layer.layer_interlocking.removals)
+        if (removal.region_index == int(region_index))
+            expolygons_append(removed, removal.polygons);
+    if (! removed.empty())
+        out = diff_ex(out, removed);
+}
+
 void Layer::restore_untyped_slices()
 {
     if (layer_needs_raw_backup(this)) {
-        for (LayerRegion *layerm : m_regions)
-            layerm->slices.set(layerm->raw_slices, stInternal);
+        for (size_t region_index = 0; region_index < m_regions.size(); ++ region_index) {
+            LayerRegion *layerm = m_regions[region_index];
+            if (this->layer_interlocking.empty()) {
+                layerm->slices.set(layerm->raw_slices, stInternal);
+            } else {
+                ExPolygons slices;
+                interlocked_region_slices(*this, region_index, *layerm, slices);
+                layerm->slices.set(std::move(slices), stInternal);
+            }
+        }
     } else {
         assert(m_regions.size() == 1);
         m_regions.front()->slices.set(this->lslices, stInternal);
@@ -141,10 +174,18 @@ void Layer::restore_untyped_slices()
 void Layer::restore_untyped_slices_no_extra_perimeters()
 {
     if (layer_needs_raw_backup(this)) {
-        for (LayerRegion *layerm : m_regions)
+        for (size_t region_index = 0; region_index < m_regions.size(); ++ region_index) {
+            LayerRegion *layerm = m_regions[region_index];
             //BBS: remove extra_perimeters. Always false
         	//if (! layerm->region().config().extra_perimeters.value)
+            if (this->layer_interlocking.empty()) {
             	layerm->slices.set(layerm->raw_slices, stInternal);
+            } else {
+                ExPolygons slices;
+                interlocked_region_slices(*this, region_index, *layerm, slices);
+                layerm->slices.set(std::move(slices), stInternal);
+            }
+        }
     } else {
     	assert(m_regions.size() == 1);
     	LayerRegion *layerm = m_regions.front();
@@ -152,6 +193,96 @@ void Layer::restore_untyped_slices_no_extra_perimeters()
         //if (! layerm->region().config().extra_perimeters.value)
         	layerm->slices.set(this->lslices, stInternal);
     }
+}
+
+// Merge all regions' pristine (raw) slices to get the islands as they were sliced, before any
+// contact-face interlocking overlay. Mirrors make_slices().
+static ExPolygons pristine_layer_slices(const Layer &layer)
+{
+    if (layer.regions().size() == 1)
+        return layer.regions().front()->raw_slices;
+    Polygons polygons;
+    for (const LayerRegion *layerm : layer.regions())
+        polygons_append(polygons, to_polygons(layerm->raw_slices));
+    return union_safety_offset_ex(polygons);
+}
+
+// Replace lslices by the given islands, chained by the shortest travel distance like make_slices().
+static void assign_layer_lslices(Layer &layer, ExPolygons &&slices)
+{
+    Points ordering_points;
+    ordering_points.reserve(slices.size());
+    for (const ExPolygon &ex : slices)
+        ordering_points.push_back(ex.contour.first_point());
+    std::vector<Points::size_type> order = chain_points(ordering_points);
+
+    layer.lslices.clear();
+    layer.lslices.reserve(slices.size());
+    for (size_t i : order)
+        layer.lslices.emplace_back(std::move(slices[i]));
+
+    layer.lslices_bboxes.clear();
+    layer.lslices_bboxes.reserve(layer.lslices.size());
+    for (const ExPolygon &expoly : layer.lslices)
+        layer.lslices_bboxes.emplace_back(get_extents(expoly));
+}
+
+// Pristine layer slices: the elephant foot compensated first layers keep uncompensated slices.
+static ExPolygons layer_slices_base(const Layer &layer)
+{
+    return layer.layer_interlocking.base_lslices.empty() ?
+        pristine_layer_slices(layer) : layer.layer_interlocking.base_lslices;
+}
+
+void Layer::hide_layer_interlocking_from_slices()
+{
+    if (this->layer_interlocking.empty())
+        return;
+    ExPolygons slices = layer_slices_base(*this);
+    assign_layer_lslices(*this, std::move(slices));
+    // The support generator also reads the region slices.
+    for (LayerRegion *layerm : m_regions)
+        layerm->slices.set(layerm->raw_slices, stInternal);
+}
+
+void Layer::show_layer_interlocking_in_slices()
+{
+    if (this->layer_interlocking.empty())
+        return;
+    ExPolygons slices = layer_slices_base(*this);
+    for (const LayerInterlockingDelta::Addition &addition : this->layer_interlocking.additions)
+        expolygons_append(slices, addition.polygons);
+    if (! this->layer_interlocking.additions.empty())
+        slices = union_safety_offset_ex(to_polygons(std::move(slices)));
+    if (! this->layer_interlocking.removals.empty()) {
+        ExPolygons removed;
+        for (const LayerInterlockingDelta::Removal &removal : this->layer_interlocking.removals)
+            expolygons_append(removed, removal.polygons);
+        slices = diff_ex(slices, removed);
+    }
+    assign_layer_lslices(*this, std::move(slices));
+
+    // The walls are generated from the region slices, not from lslices. A freshly sliced layer is
+    // not "typed" yet, so make_perimeters() will not restore the region slices from raw_slices;
+    // update them here as well so the very first slice run prints the tongues.
+    for (size_t region_index = 0; region_index < m_regions.size(); ++ region_index) {
+        ExPolygons region_slices;
+        interlocked_region_slices(*this, region_index, *m_regions[region_index], region_slices);
+        m_regions[region_index]->slices.set(std::move(region_slices), stInternal);
+    }
+}
+
+void Layer::reset_layer_interlocking_overlay()
+{
+    if (this->layer_interlocking.empty())
+        return;
+    this->hide_layer_interlocking_from_slices();
+    this->layer_interlocking.clear_overlay();
+}
+
+void Layer::apply_layer_interlocking_overlay()
+{
+    this->show_layer_interlocking_in_slices();
 }
 
 ExPolygons Layer::merged(float offset_scaled) const

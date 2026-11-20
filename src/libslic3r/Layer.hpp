@@ -118,6 +118,37 @@ private:
     const PrintRegion *m_region;
 };
 
+// Contact-face interlocking overlay shared by the layers of one plate.
+// The pristine slices stay untouched in LayerRegion::raw_slices; this overlay is applied on top of
+// them whenever the untyped slices are restored (before walls, and again before infill), so a
+// re-planned overlay replaces the previous one instead of accumulating on it.
+struct LayerInterlockingDelta
+{
+    struct Addition
+    {
+        // Index into Layer::m_regions of the region that owns the tongue.
+        int       region_index { -1 };
+        ExPolygons polygons;
+    };
+
+    struct Removal
+    {
+        // Index into Layer::m_regions of the region that gives the area up.
+        int       region_index { -1 };
+        ExPolygons polygons;
+    };
+
+    // Pristine Layer::lslices, stored only when they cannot be reconstructed from the region raw
+    // slices (the elephant foot compensation keeps uncompensated slices in lslices).
+    ExPolygons            base_lslices;
+    std::vector<Addition> additions;
+    // Polygons removed from the receiving regions (and from lslices), per region.
+    std::vector<Removal>  removals;
+
+    bool empty() const { return additions.empty() && removals.empty(); }
+    void clear_overlay() { additions.clear(); removals.clear(); }
+};
+
 class Layer
 {
 public:
@@ -154,6 +185,19 @@ public:
     ExPolygons 				 lslices;
     ExPolygons 				 lslices_extrudable;  // BBS: the extrudable part of lslices used for tree support
     std::vector<BoundingBox> lslices_bboxes;
+
+    // Contact-face interlocking overlay (see LayerInterlockingDelta above). Empty unless the
+    // "layer_interlocking_enable" print option is on and this layer takes part in a contact.
+    LayerInterlockingDelta   layer_interlocking;
+
+    // Refresh lslices and lslices_bboxes from the region slices plus the interlocking overlay.
+    void                    apply_layer_interlocking_overlay();
+    // Hide / re-apply the overlay in lslices only. The support generator must not see the tongues:
+    // a tongue is supported by the neighbouring object, so it is not an overhang of its own object.
+    void                    hide_layer_interlocking_from_slices();
+    void                    show_layer_interlocking_in_slices();
+    // Drop the overlay and restore lslices and the region slices from the pristine raw slices.
+    void                    reset_layer_interlocking_overlay();
 
     // BBS
     ExPolygons              loverhangs;

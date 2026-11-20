@@ -687,6 +687,12 @@ protected:
 	}
     bool            invalidate_step(PrintStepEnum step)
 		{ return m_state.invalidate(step, this->cancel_callback()); }
+    // Invalidate a step without stopping the background task that is currently running.
+    // Used by slicing stages that run on the worker thread and re-run dependent objects' steps there.
+    bool            invalidate_step_without_cancel(PrintStepEnum step)
+        { return m_state.invalidate(step, [](){}); }
+    bool            invalidate_steps_without_cancel(std::initializer_list<PrintStepEnum> il)
+        { return m_state.invalidate_multiple(il.begin(), il.end(), [](){}); }
     template<typename StepTypeIterator>
     bool            invalidate_steps(StepTypeIterator step_begin, StepTypeIterator step_end)
         { return m_state.invalidate_multiple(step_begin, step_end, this->cancel_callback()); }
@@ -729,6 +735,11 @@ protected:
 
     bool            invalidate_step(PrintObjectStepEnum step)
         { return m_state.invalidate(step, PrintObjectBase::cancel_callback(m_print)); }
+    // Invalidate a step without stopping the background task that is currently running (see above).
+    bool            invalidate_step_without_cancel(PrintObjectStepEnum step)
+        { return m_state.invalidate(step, [](){}); }
+    bool            invalidate_steps_without_cancel(std::initializer_list<PrintObjectStepEnum> il)
+        { return m_state.invalidate_multiple(il.begin(), il.end(), [](){}); }
     template<typename StepTypeIterator>
     bool            invalidate_steps(StepTypeIterator step_begin, StepTypeIterator step_end)
         { return m_state.invalidate_multiple(step_begin, step_end, PrintObjectBase::cancel_callback(m_print)); }

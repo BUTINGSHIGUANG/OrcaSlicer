@@ -73,6 +73,35 @@ using namespace std::literals;
 
 namespace Slic3r {
 
+namespace {
+// Contact-face interlocking tongues are carried by the neighbouring object, not by the same
+// object's lower layer, so the support generator must not treat them as overhangs. Hide the
+// overlay from lslices while support material is being generated, then restore it.
+struct ScopedInterlockingSlicesHidden
+{
+    explicit ScopedInterlockingSlicesHidden(LayerPtrs &layers) : m_layers(layers)
+    {
+        for (const Layer *layer : m_layers)
+            if (! layer->layer_interlocking.empty()) {
+                m_active = true;
+                break;
+            }
+        if (m_active)
+            for (Layer *layer : m_layers)
+                layer->hide_layer_interlocking_from_slices();
+    }
+    ~ScopedInterlockingSlicesHidden()
+    {
+        if (m_active)
+            for (Layer *layer : m_layers)
+                layer->show_layer_interlocking_in_slices();
+    }
+private:
+    LayerPtrs &m_layers;
+    bool       m_active { false };
+};
+} // namespace
+
 // Constructor is called from the main thread, therefore all Model / ModelObject / ModelIntance data are valid.
 PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances) :
     PrintObjectBaseWithState(print, model_object),
@@ -127,6 +156,10 @@ PrintBase::ApplyStatus PrintObject::set_instances(PrintInstances &&instances)
     	[](const PrintInstance& lhs, const PrintInstance& rhs) { return lhs.model_instance == rhs.model_instance && lhs.shift == rhs.shift; });
     if (! equal) {
         status = PrintBase::APPLY_STATUS_CHANGED;
+        // Contact-face interlocking depends on the relative position of the objects on the plate,
+        // so moving an instance invalidates the per-layer contact layout of this object.
+        if (m_print->config().layer_interlocking_enable.value)
+            this->invalidate_step(posSlice);
         // Tree support branches are routed against the machine border (bed bounds) anchored to the
         // instance shift, so a pure XY translation makes the cached tree support layers stale and they
         // have to be regenerated. Regular supports are computed in object coordinates and stay valid
@@ -637,6 +670,8 @@ void PrintObject::detect_overhangs_for_lift()
 void PrintObject::generate_support_material()
 {
     if (this->set_started(posSupportMaterial)) {
+        // Hide contact-face interlocking tongues from the support generator (see the helper).
+        ScopedInterlockingSlicesHidden interlocking_hidden(m_layers);
         this->clear_support_layers();
 
         if(!has_support() && !m_print->get_no_check_flag()) {
@@ -981,7 +1016,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "interlocking_beam_layer_count"
             || opt_key == "interlocking_depth"
             || opt_key == "interlocking_boundary_avoidance"
-            || opt_key == "interlocking_beam_width") {
+            || opt_key == "interlocking_beam_width"
+            || opt_key == "layer_interlocking_participate") {
             steps.emplace_back(posSlice);
         } else if (
                opt_key == "mixed_filament_gradient_mode"
@@ -1307,6 +1343,38 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
     invalidated |= m_print->invalidate_step(psWipeTower);
     // Invalidate G-code export in any case.
     invalidated |= m_print->invalidate_step(psGCodeExport);
+    return invalidated;
+}
+
+// Same dependency propagation as invalidate_step(), but without stopping the background task.
+// Called from Print::process() on the worker thread, where cancelling would abort the very slicing
+// run that is invalidating the steps (and deadlock the background process on itself).
+bool PrintObject::invalidate_step_without_cancel(PrintObjectStep step)
+{
+	bool invalidated = Inherited::invalidate_step_without_cancel(step);
+
+    // propagate to dependent steps
+    if (step == posPerimeters) {
+		invalidated |= Inherited::invalidate_steps_without_cancel({ posPrepareInfill, posInfill, posIroning, posSimplifyPath, posSimplifyInfill });
+        invalidated |= m_print->invalidate_steps_without_cancel({ psSkirtBrim });
+    } else if (step == posPrepareInfill) {
+        invalidated |= Inherited::invalidate_steps_without_cancel({ posInfill, posIroning, posSimplifyPath, posSimplifyInfill });
+    } else if (step == posInfill) {
+        invalidated |= Inherited::invalidate_steps_without_cancel({ posIroning, posSimplifyInfill });
+        invalidated |= m_print->invalidate_steps_without_cancel({ psSkirtBrim });
+    } else if (step == posSlice) {
+		invalidated |= Inherited::invalidate_steps_without_cancel({ posPerimeters, posPrepareInfill, posInfill, posIroning, posSupportMaterial, posSimplifyPath, posSimplifyInfill });
+        invalidated |= m_print->invalidate_steps_without_cancel({ psSkirtBrim });
+        m_slicing_params.valid = false;
+        this->clear_local_z_plan();
+    } else if (step == posSupportMaterial) {
+        invalidated |= Inherited::invalidate_steps_without_cancel({ posSimplifySupportPath });
+        invalidated |= m_print->invalidate_steps_without_cancel({ psSkirtBrim });
+        m_slicing_params.valid = false;
+    }
+
+    invalidated |= m_print->invalidate_step_without_cancel(psWipeTower);
+    invalidated |= m_print->invalidate_step_without_cancel(psGCodeExport);
     return invalidated;
 }
 

@@ -6,6 +6,7 @@
 #include "ClipperUtils.hpp"
 #include "Extruder.hpp"
 #include "Flow.hpp"
+#include "Feature/LayerInterlocking/LayerInterlocking.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "I18N.hpp"
 #include "LocalZOrderOptimizer.hpp"
@@ -748,7 +749,13 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             // Spiral Vase forces different kind of slicing than the normal model:
             // In Spiral Vase mode, holes are closed and only the largest area contour is kept at each layer.
             // Therefore toggling the Spiral Vase on / off requires complete reslicing.
-            || opt_key == "spiral_mode") {
+            || opt_key == "spiral_mode"
+            // Contact-face interlocking rewrites the slices of both participants.
+            || opt_key == "layer_interlocking_enable"
+            || opt_key == "layer_interlocking_distance"
+            || opt_key == "layer_interlocking_extension"
+            || opt_key == "layer_interlocking_layer_count"
+            || opt_key == "layer_interlocking_participate") {
             osteps.emplace_back(posSlice);
         } else if (
                opt_key == "print_sequence"
@@ -2465,10 +2472,25 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     int object_count = m_objects.size();
     std::set<PrintObject*> need_slicing_objects;
     std::set<PrintObject*> re_slicing_objects;
+    const bool layer_interlocking_enabled = this->config().layer_interlocking_enable.value;
+    if (layer_interlocking_enabled && use_cache) {
+        // A cached slice was planned for another plate layout (or without the feature). Contact-face
+        // interlocking depends on the relative position of all objects, so the cache is bypassed.
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": layer interlocking is enabled, ignoring the slice cache.";
+        for (PrintObject *obj : m_objects)
+            obj->invalidate_step_without_cancel(posSlice);
+        use_cache = false;
+    }
     if (!use_cache) {
         for (int index = 0; index < object_count; index++)
         {
             PrintObject *obj =  m_objects[index];
+            // Every object gets its own tongue layout, so identical objects at different plate
+            // positions must not share one sliced layer set while the feature is on.
+            if (layer_interlocking_enabled) {
+                need_slicing_objects.insert(obj);
+                continue;
+            }
             for (PrintObject *slicing_obj : need_slicing_objects)
             {
                 if (is_print_object_the_same(obj, slicing_obj)) {
@@ -2515,6 +2537,36 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": total object counts %1% in current print, need to slice %2%")%m_objects.size()%need_slicing_objects.size();
     BOOST_LOG_TRIVIAL(info) << "Starting the slicing process." << log_memory_info();
     if (!use_cache) {
+        if (layer_interlocking_enabled) {
+            // Contact-face interlocking is planned over the whole plate: slice every object first,
+            // then rewrite the contact bands, and only then let the objects generate their walls.
+            bool any_reslice = false;
+            for (PrintObject *obj : need_slicing_objects)
+                if (!obj->is_step_done(posSlice)) {
+                    any_reslice = true;
+                    break;
+                }
+            if (any_reslice) {
+                // Any change on the plate can change the tongue layout of every participant, so all
+                // of them regenerate their walls, infill, support and overhang detection.
+                for (PrintObject *obj : m_objects) {
+                    bool participates = false;
+                    for (size_t region_id = 0; region_id < obj->num_printing_regions() && ! participates; ++ region_id)
+                        participates = obj->printing_region(region_id).config().layer_interlocking_participate.value;
+                    if (participates) {
+                        obj->invalidate_step_without_cancel(posPerimeters);
+                        obj->invalidate_step_without_cancel(posEstimateCurledExtrusions);
+                        obj->invalidate_step_without_cancel(posSupportMaterial);
+                        obj->invalidate_step_without_cancel(posDetectOverhangsForLift);
+                    }
+                }
+                for (PrintObject *obj : m_objects)
+                    if (need_slicing_objects.count(obj) != 0)
+                        obj->slice();
+                this->throw_if_canceled();
+                LayerInterlocking::apply(*this, [this]() { this->throw_if_canceled(); });
+            }
+        }
         for (PrintObject *obj : m_objects) {
             if (need_slicing_objects.count(obj) != 0) {
                 obj->make_perimeters();
