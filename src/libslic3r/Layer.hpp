@@ -144,9 +144,16 @@ struct LayerInterlockingDelta
     std::vector<Addition> additions;
     // Polygons removed from the receiving regions (and from lslices), per region.
     std::vector<Removal>  removals;
+    // Union of the tongues of a whole contact run, in the local coordinates of this object.
+    // The band is material provided by the neighbouring body on the adjoining layers, therefore it
+    // must not be classified as a top / bottom / bridge surface of this object. The mask is also
+    // used by the perimeter generator as extra upper / lower coverage.
+    ExPolygons            corridor;
 
-    bool empty() const { return additions.empty() && removals.empty(); }
-    void clear_overlay() { additions.clear(); removals.clear(); }
+    bool empty() const { return additions.empty() && removals.empty() && corridor.empty(); }
+    // True when this layer really changes its slices (a corridor alone does not change geometry).
+    bool has_geometry() const { return ! additions.empty() || ! removals.empty(); }
+    void clear_overlay() { additions.clear(); removals.clear(); corridor.clear(); }
 };
 
 class Layer
@@ -192,6 +199,9 @@ public:
 
     // Refresh lslices and lslices_bboxes from the region slices plus the interlocking overlay.
     void                    apply_layer_interlocking_overlay();
+    // Islands as they were sliced, without the interlocking overlay. Untouched layers use these
+    // slices of their neighbours so the top / bottom shells keep their original surface typing.
+    ExPolygons              pristine_lslices() const;
     // Hide / re-apply the overlay in lslices only. The support generator must not see the tongues:
     // a tongue is supported by the neighbouring object, so it is not an overhang of its own object.
     void                    hide_layer_interlocking_from_slices();

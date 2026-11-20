@@ -207,6 +207,13 @@ static ExPolygons pristine_layer_slices(const Layer &layer)
     return union_safety_offset_ex(polygons);
 }
 
+ExPolygons Layer::pristine_lslices() const
+{
+    if (! this->layer_interlocking.base_lslices.empty())
+        return this->layer_interlocking.base_lslices;
+    return pristine_layer_slices(*this);
+}
+
 // Replace lslices by the given islands, chained by the shortest travel distance like make_slices().
 static void assign_layer_lslices(Layer &layer, ExPolygons &&slices)
 {
@@ -236,7 +243,7 @@ static ExPolygons layer_slices_base(const Layer &layer)
 
 void Layer::hide_layer_interlocking_from_slices()
 {
-    if (this->layer_interlocking.empty())
+    if (! this->layer_interlocking.has_geometry())
         return;
     ExPolygons slices = layer_slices_base(*this);
     assign_layer_lslices(*this, std::move(slices));
@@ -247,18 +254,36 @@ void Layer::hide_layer_interlocking_from_slices()
 
 void Layer::show_layer_interlocking_in_slices()
 {
-    if (this->layer_interlocking.empty())
+    if (! this->layer_interlocking.has_geometry())
         return;
-    ExPolygons slices = layer_slices_base(*this);
-    for (const LayerInterlockingDelta::Addition &addition : this->layer_interlocking.additions)
-        expolygons_append(slices, addition.polygons);
-    if (! this->layer_interlocking.additions.empty())
-        slices = union_safety_offset_ex(to_polygons(std::move(slices)));
-    if (! this->layer_interlocking.removals.empty()) {
-        ExPolygons removed;
-        for (const LayerInterlockingDelta::Removal &removal : this->layer_interlocking.removals)
-            expolygons_append(removed, removal.polygons);
-        slices = diff_ex(slices, removed);
+
+    // Rebuild lslices exactly like make_slices() from the overlaid region slices. Do not subtract
+    // the removals globally: for two parts of one object the addition of one region and the removal
+    // of the other describe the same volume, so subtracting them from the merged islands would punch
+    // a hole into the object. detect_surfaces_type() would then classify the tongue on the next layer
+    // as a top surface.
+    ExPolygons slices;
+    if (! this->layer_interlocking.base_lslices.empty())
+        // Elephant foot compensated first layers keep the uncompensated islands.
+        slices = this->layer_interlocking.base_lslices;
+
+    if (m_regions.size() == 1) {
+        ExPolygons region_slices;
+        interlocked_region_slices(*this, 0, *m_regions.front(), region_slices);
+        if (slices.empty())
+            slices = std::move(region_slices);
+        else if (! region_slices.empty()) {
+            expolygons_append(slices, std::move(region_slices));
+            slices = union_ex(slices);
+        }
+    } else {
+        Polygons polygons = to_polygons(std::move(slices));
+        for (size_t region_index = 0; region_index < m_regions.size(); ++ region_index) {
+            ExPolygons region_slices;
+            interlocked_region_slices(*this, region_index, *m_regions[region_index], region_slices);
+            polygons_append(polygons, to_polygons(std::move(region_slices)));
+        }
+        slices = union_safety_offset_ex(polygons);
     }
     assign_layer_lslices(*this, std::move(slices));
 
@@ -276,7 +301,8 @@ void Layer::reset_layer_interlocking_overlay()
 {
     if (this->layer_interlocking.empty())
         return;
-    this->hide_layer_interlocking_from_slices();
+    if (this->layer_interlocking.has_geometry())
+        this->hide_layer_interlocking_from_slices();
     this->layer_interlocking.clear_overlay();
 }
 

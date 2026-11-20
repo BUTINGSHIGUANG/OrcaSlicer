@@ -82,7 +82,7 @@ struct ScopedInterlockingSlicesHidden
     explicit ScopedInterlockingSlicesHidden(LayerPtrs &layers) : m_layers(layers)
     {
         for (const Layer *layer : m_layers)
-            if (! layer->layer_interlocking.empty()) {
+            if (layer->layer_interlocking.has_geometry()) {
                 m_active = true;
                 break;
             }
@@ -1455,13 +1455,51 @@ void PrintObject::detect_surfaces_type()
                         layerm_slices_surfaces = union_ex(layerm_slices_surfaces, to_expolygons(layerm->fill_surfaces.surfaces));
                     }
 
+                    // Contact-face interlocking: this band is material provided by the neighbouring
+                    // body on the adjoining layers. It must not be typed as a top / bottom / bridge
+                    // surface of this object; it is printed as solid infill instead. Only layers
+                    // that really change their slices use the corridor, so the top / bottom shell
+                    // layers and their neighbours keep the original surface typing.
+                    const bool interlocked_layer = layer->layer_interlocking.has_geometry();
+                    ExPolygons corridor_here;
+                    if (interlocked_layer && ! layer->layer_interlocking.corridor.empty())
+                        corridor_here = intersection_ex(layer->layer_interlocking.corridor, layerm_slices_surfaces);
+                    // Only the tongue itself is forced solid; the rest of the corridor keeps the
+                    // normal sparse / solid infill decided by its own surface type.
+                    ExPolygons interlocking_solid;
+                    if (interlocked_layer) {
+                        for (const LayerInterlockingDelta::Addition &addition : layer->layer_interlocking.additions)
+                            if (addition.region_index == int(region_id))
+                                expolygons_append(interlocking_solid, addition.polygons);
+                        if (! interlocking_solid.empty())
+                            interlocking_solid = intersection_ex(interlocking_solid, layerm_slices_surfaces);
+                    }
+
                     // find top surfaces (difference between current surfaces
                     // of current layer and upper one)
                     Surfaces top;
                     if (upper_layer) {
-                        ExPolygons upper_slices = interface_shells ?
-                            diff_ex(layerm_slices_surfaces, upper_layer->m_regions[region_id]->slices.surfaces, ApplySafetyOffset::Yes) :
-                            diff_ex(layerm_slices_surfaces, upper_layer->lslices, ApplySafetyOffset::Yes);
+                        // The corridor of the upper layer is material of the joined body as well,
+                        // so the tongue is not exposed at the contact face.
+                        ExPolygons upper_slices;
+                        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
+                            ExPolygons upper_coverage = interface_shells ?
+                                to_expolygons(upper_layer->m_regions[region_id]->slices.surfaces) :
+                                upper_layer->lslices;
+                            expolygons_append(upper_coverage, upper_layer->layer_interlocking.corridor);
+                            upper_coverage = union_ex(upper_coverage);
+                            upper_slices = diff_ex(layerm_slices_surfaces, upper_coverage, ApplySafetyOffset::Yes);
+                        } else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
+                            // This layer is not interlocked (for example a top / bottom shell
+                            // layer): compare against the neighbour as it was originally sliced.
+                            ExPolygons upper_pristine = interface_shells ?
+                                upper_layer->m_regions[region_id]->raw_slices :
+                                upper_layer->pristine_lslices();
+                            upper_slices = diff_ex(layerm_slices_surfaces, upper_pristine, ApplySafetyOffset::Yes);
+                        } else
+                            upper_slices = interface_shells ?
+                                diff_ex(layerm_slices_surfaces, upper_layer->m_regions[region_id]->slices.surfaces, ApplySafetyOffset::Yes) :
+                                diff_ex(layerm_slices_surfaces, upper_layer->lslices, ApplySafetyOffset::Yes);
                         surfaces_append(top, opening_ex(upper_slices, offset), stTop);
                     } else {
                         // if no upper layer, all surfaces of this one are solid
@@ -1483,24 +1521,42 @@ void PrintObject::detect_surfaces_type()
                             opening_ex(diff(layerm_slices_surfaces, lower_slices, true), offset),
                             surface_type_bottom_other);
 #else
-                        // Any surface lying on the void is a true bottom bridge (an overhang)
+                        // Any surface lying on the void is a true bottom bridge (an overhang).
+                        // The corridor of the lower layer counts as material of the joined body.
+                        ExPolygons        lower_pristine;
+                        const ExPolygons *lower_base = &lower_layer->lslices;
+                        if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
+                            // Untouched layer: compare against the neighbour as originally sliced.
+                            lower_pristine = lower_layer->pristine_lslices();
+                            lower_base     = &lower_pristine;
+                        }
+                        ExPolygons bottom_diff;
+                        if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty()) {
+                            ExPolygons lower_coverage = *lower_base;
+                            expolygons_append(lower_coverage, lower_layer->layer_interlocking.corridor);
+                            lower_coverage = union_ex(lower_coverage);
+                            bottom_diff = diff_ex(layerm_slices_surfaces, lower_coverage, ApplySafetyOffset::Yes);
+                        } else
+                            bottom_diff = diff_ex(layerm_slices_surfaces, *lower_base, ApplySafetyOffset::Yes);
                         surfaces_append(
                             bottom,
-                            opening_ex(
-                                diff_ex(layerm_slices_surfaces, lower_layer->lslices, ApplySafetyOffset::Yes),
-                                offset),
+                            opening_ex(std::move(bottom_diff), offset),
                             surface_type_bottom_other);
                         // if user requested internal shells, we need to identify surfaces
                         // lying on other slices not belonging to this region
                         if (interface_shells) {
                             // non-bridging bottom surfaces: any part of this layer lying
                             // on something else, excluding those lying on our own region
+                            const ExPolygons lower_own_region =
+                                (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) ?
+                                    lower_layer->m_regions[region_id]->raw_slices :
+                                    to_expolygons(lower_layer->m_regions[region_id]->slices.surfaces);
                             surfaces_append(
                                 bottom,
                                 opening_ex(
                                     diff_ex(
-                                        intersection(layerm_slices_surfaces, lower_layer->lslices), // supported
-                                        lower_layer->m_regions[region_id]->slices.surfaces,
+                                        intersection(layerm_slices_surfaces, *lower_base), // supported
+                                        lower_own_region,
                                         ApplySafetyOffset::Yes),
                                     offset),
                                 stBottom);
@@ -1560,6 +1616,21 @@ void PrintObject::detect_surfaces_type()
                     }
         #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
+                    // Contact-face interlocking: the corridor is never exposed, neither upwards nor
+                    // downwards; the neighbouring body keeps it covered on the adjoining layers.
+                    if (! corridor_here.empty()) {
+                        auto trim_surfaces = [&corridor_here](Surfaces &surfaces) {
+                            Surfaces trimmed;
+                            for (Surface &surface : surfaces) {
+                                ExPolygons outside = diff_ex(ExPolygons{ surface.expolygon }, corridor_here);
+                                surfaces_append(trimmed, std::move(outside), surface.surface_type);
+                            }
+                            surfaces = std::move(trimmed);
+                        };
+                        trim_surfaces(top);
+                        trim_surfaces(bottom);
+                    }
+
                     // save surfaces to layer
                     Surfaces &surfaces_out = interface_shells ? surfaces_new[idx_layer] : layerm->slices.surfaces;
                     Surfaces  surfaces_backup;
@@ -1574,7 +1645,16 @@ void PrintObject::detect_surfaces_type()
                     {
                         Polygons topbottom = to_polygons(top);
                         polygons_append(topbottom, to_polygons(bottom));
-                        surfaces_append(surfaces_out, diff_ex(surfaces_prev_expolys, topbottom), stInternal);
+                        ExPolygons internal = diff_ex(surfaces_prev_expolys, topbottom);
+                        if (! interlocking_solid.empty()) {
+                            // The interlocking tongue is functional material: print it solid.
+                            ExPolygons tongue_solid = intersection_ex(internal, interlocking_solid);
+                            internal = diff_ex(internal, interlocking_solid);
+                            surfaces_append(surfaces_out, std::move(internal), stInternal);
+                            surfaces_append(surfaces_out, std::move(tongue_solid), stInternalSolid);
+                        } else {
+                            surfaces_append(surfaces_out, std::move(internal), stInternal);
+                        }
                     }
 
                     surfaces_append(surfaces_out, std::move(top));

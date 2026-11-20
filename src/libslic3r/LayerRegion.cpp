@@ -217,15 +217,52 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         fill_no_overlap
     );
     
-    if (this->layer()->lower_layer != nullptr)
+    // Contact-face interlocking: on the adjoining layers the neighbouring body covers the contact
+    // band, therefore the interlocking corridor counts as extra upper / lower coverage. Without it
+    // the side walls of a tongue would be treated as overhangs / bridges. Only layers that really
+    // change their slices use the corridor, so the shell layers keep their original wall paths.
+    const bool        interlocked_layer = this->layer()->layer_interlocking.has_geometry();
+    ExPolygons        lower_slices_aug;
+    ExPolygons        upper_slices_aug;
+    SurfaceCollection upper_slices_same_region_aug;
+
+    if (const Layer *lower_layer = this->layer()->lower_layer; lower_layer != nullptr) {
         // Cummulative sum of polygons over all the regions.
-        g.lower_slices = &this->layer()->lower_layer->lslices;
-    if (this->layer()->upper_layer != NULL)
-        g.upper_slices = &this->layer()->upper_layer->lslices;
+        if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty()) {
+            lower_slices_aug = union_ex(lower_layer->lslices, lower_layer->layer_interlocking.corridor);
+            g.lower_slices   = &lower_slices_aug;
+        } else if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
+            // Untouched layer (for example a shell layer): use the neighbour as originally sliced.
+            lower_slices_aug = lower_layer->pristine_lslices();
+            g.lower_slices   = &lower_slices_aug;
+        } else
+            g.lower_slices = &lower_layer->lslices;
+    }
+    if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
+        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
+            upper_slices_aug = union_ex(upper_layer->lslices, upper_layer->layer_interlocking.corridor);
+            g.upper_slices   = &upper_slices_aug;
+        } else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
+            upper_slices_aug = upper_layer->pristine_lslices();
+            g.upper_slices   = &upper_slices_aug;
+        } else
+            g.upper_slices = &upper_layer->lslices;
+    }
 
     int region_id = this->region().print_object_region_id();
-    if (this->layer()->upper_layer != NULL)
-        g.upper_slices_same_region = &this->layer()->upper_layer->get_region(region_id)->slices;
+    if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
+        const SurfaceCollection &upper_same_region = upper_layer->get_region(region_id)->slices;
+        if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
+            upper_slices_same_region_aug.set(upper_layer->get_region(region_id)->raw_slices, stInternal);
+            g.upper_slices_same_region = &upper_slices_same_region_aug;
+        } else if (! interlocked_layer || upper_layer->layer_interlocking.corridor.empty())
+            g.upper_slices_same_region = &upper_same_region;
+        else {
+            ExPolygons same_region = union_ex(to_expolygons(upper_same_region.surfaces), upper_layer->layer_interlocking.corridor);
+            upper_slices_same_region_aug.set(std::move(same_region), stInternal);
+            g.upper_slices_same_region = &upper_slices_same_region_aug;
+        }
+    }
 
     g.layer_id              = (int)this->layer()->id();
     g.ext_perimeter_flow    = this->flow(frExternalPerimeter);
