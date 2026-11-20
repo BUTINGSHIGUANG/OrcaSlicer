@@ -269,25 +269,25 @@ ExPolygons make_tongue(const ExPolygons &owner, const ExPolygons &receiver, cons
     if (tongue.empty())
         return {};
 
-    // The receiver keeps its outer wall: material within one wall thickness of the receiver's free
-    // boundary must not be carved away by the tongue, otherwise the outer surface would visibly
-    // shift. The boundary facing the contact band is exempt, otherwise the tongue would be cut off
-    // from the owner as well.
+    // Keep the tongue away from every free surface of the joined bodies: a tongue reaching an
+    // outer wall would show up on the outside of the object. The band around the outer silhouette
+    // is forbidden, except in the vicinity of the contact band itself (the gap the tongue must
+    // cross). Complex and narrow contacts therefore lose their tongue locally instead of pushing
+    // material through an outer wall.
     if (protection > 0) {
-        ExPolygons receiver_core  = offset_ex(receiver, -float(protection));
-        ExPolygons receiver_shell = diff_ex(receiver, receiver_core);
-        if (! receiver_shell.empty()) {
-            ExPolygons contact_face = intersection_ex(receiver_shell, offset_ex(zone, float(protection)));
-            ExPolygons forbidden    = diff_ex(receiver_shell, contact_face);
-            if (! forbidden.empty()) {
-                tongue = diff_ex(tongue, forbidden);
-                if (tongue.empty())
-                    return {};
-            }
+        ExPolygons bodies          = union_ex(owner, receiver);
+        ExPolygons outer_band      = diff_ex(offset_ex(bodies, float(protection)),
+                                             offset_ex(bodies, -float(protection)));
+        ExPolygons contact_vicinity = offset_ex(zone, float(protection));
+        ExPolygons forbidden       = diff_ex(outer_band, contact_vicinity);
+        if (! forbidden.empty()) {
+            tongue = diff_ex(tongue, forbidden);
+            if (tongue.empty())
+                return {};
         }
         // A receiver that is thinner than two wall thicknesses has no room for a tongue without
         // touching its outer surface; such a contact band is skipped locally.
-        if (receiver_core.empty())
+        if (offset_ex(receiver, -float(protection)).empty())
             return {};
     }
 
