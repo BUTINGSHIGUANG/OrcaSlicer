@@ -292,7 +292,7 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
 
     // Wide contact: the tongue is as wide as the overlapping face minus one wall thickness per side,
     // which keeps it off the free surfaces. Narrow contact (a thin strip): trim much less so the
-    // tongue and both of its walls span the whole contact patch instead of shrinking to a nub.
+    // bond uses the whole overlap width.
     const double raw_width = frame.t_max - frame.t_min;
     const bool   wide      = (raw_width - 2. * double(protection)) >= 4. * double(protection);
     const double lateral_trim = wide ? double(protection) : 0.25 * double(protection);
@@ -303,29 +303,41 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     if (t1 <= t0)
         return false;
 
-    // A narrow tongue is also grown deeper so its walls reach into the receiver instead of folding
-    // back onto the contact face.
     const coord_t extension = wide ? settings.extension :
         std::max<coord_t>(settings.extension, coord_t(1.5 * double(protection)));
     const double  margin = double(extension) + double(min_width);
     ExPolygons    slab { ExPolygon(make_slab(frame, t0, t1, frame.n_min - margin, frame.n_max + margin)) };
-    ExPolygons    candidate = intersection_ex(offset_ex(owner, float(extension)), slab);
-    if (candidate.empty())
-        return false;
 
-    ExPolygons core = intersection_ex(candidate, receiver);
-    if (core.empty())
-        return false;
-
-    if (! safe_union.empty())
-        core = intersection_ex(core, safe_union);
-    if (core.empty())
-        return false;
-
-    // A receiver that is thinner than two wall thicknesses has no room for a tongue without
-    // touching its outer surface; such a contact band is skipped locally.
-    if (protection > 0 && offset_ex(receiver, -float(protection)).empty())
-        return false;
+    ExPolygons core;
+    if (wide) {
+        // The tongue stays inside the receiver's solid and one wall away from every free surface:
+        // the union of the two bodies is unchanged and the outline is identical.
+        ExPolygons candidate = intersection_ex(offset_ex(owner, float(extension)), slab);
+        if (candidate.empty())
+            return false;
+        core = intersection_ex(candidate, receiver);
+        if (core.empty())
+            return false;
+        if (! safe_union.empty())
+            core = intersection_ex(core, safe_union);
+        if (core.empty())
+            return false;
+        // A receiver that is thinner than two wall thicknesses has no room for such a tongue.
+        if (protection > 0 && offset_ex(receiver, -float(protection)).empty())
+            return false;
+    } else {
+        // Narrow contact: the owner takes over the receiver's material along the contact band, all
+        // the way to the receiver's own edge (including its wall position). The owner's perimeter
+        // therefore runs continuously from the owner's body through the seam and along the other
+        // body's edge; on the next layer the direction swaps. The union is unchanged because the
+        // band is receiver material, so the outer surface stays at exactly the same place, and both
+        // bodies' walls alternate over the same wall band instead of a single bridging infill line.
+        const double band_radius = std::max(1.5 * double(protection), double(min_width));
+        core = intersection_ex(offset_ex(zone, float(band_radius)), receiver);
+        core = intersection_ex(core, slab);
+        if (core.empty())
+            return false;
+    }
 
     // Drop sub-line-width slivers at the tapering ends of the band instead of printing wedges.
     core = opening_ex(core, float(std::max<coord_t>(1, min_width / 2)));
