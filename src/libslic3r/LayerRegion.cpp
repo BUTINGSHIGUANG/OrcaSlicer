@@ -81,6 +81,65 @@ unsigned int effective_infill_filament_id(const Layer &layer, const PrintRegionC
                                        object);
 }
 
+// Remove the portions of perimeter loops / gap fill paths that fall into the interlocking wall gap.
+// The loops become open paths at the gap, so the tongue's infill is not enclosed by a wall.
+size_t clip_interlocking_walls(ExtrusionEntityCollection &entities, const Polygons &clip)
+{
+    size_t clipped = 0;
+    ExtrusionEntityCollection out;
+    out.entities.reserve(entities.entities.size());
+    for (ExtrusionEntity *entity : entities.entities) {
+        if (ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
+            // The perimeter generator groups the walls of an island into nested collections.
+            clipped += clip_interlocking_walls(*collection, clip);
+            if (collection->empty())
+                delete collection;
+            else
+                out.entities.push_back(collection);
+        } else if (ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entity)) {
+            if (loop->paths.empty()) {
+                delete loop;
+                continue;
+            }
+            Polyline loop_line(loop->polygon().points);
+            if (loop_line.points.size() < 2) {
+                delete loop;
+                continue;
+            }
+            loop_line.points.emplace_back(loop_line.points.front());
+            const double loop_length = loop_line.length();
+            Polylines    pieces      = diff_pl(loop_line, clip);
+            double       kept_length = 0.;
+            for (const Polyline &piece : pieces)
+                kept_length += piece.length();
+            if (kept_length >= loop_length - scale_(0.02)) {
+                // Nothing was clipped; keep the original closed loop.
+                out.entities.push_back(entity);
+                continue;
+            }
+            for (const Polyline &piece : pieces)
+                if (piece.points.size() >= 2 && piece.length() > scale_(0.05))
+                    out.entities.push_back(new ExtrusionPath(piece, loop->paths.front()));
+            delete loop;
+            ++clipped;
+        } else if (ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entity)) {
+            Polylines pieces = diff_pl(path->polyline, clip);
+            if (pieces.size() == 1 && pieces.front().points.size() == path->polyline.points.size()) {
+                out.entities.push_back(entity);
+                continue;
+            }
+            for (const Polyline &piece : pieces)
+                if (piece.points.size() >= 2 && piece.length() > scale_(0.05))
+                    out.entities.push_back(new ExtrusionPath(piece, *path));
+            delete path;
+            ++clipped;
+        } else
+            out.entities.push_back(entity);
+    }
+    entities = std::move(out);
+    return clipped;
+}
+
 } // namespace
 
 unsigned int LayerRegion::extruder(FlowRole role) const
@@ -271,6 +330,31 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         g.process_arachne();
     else
         g.process_classic();
+
+    // Contact-face interlocking: open the walls around the tongue so its infill continues into
+    // both bodies' infill, and add the freed band back as fill. Wide tongues have their own
+    // perimeters removed; narrow tongues keep them and only the receiver's cut is opened.
+    Polygons   wall_gap_polygons;
+    ExPolygons fill_bands;
+    for (const LayerRegion *region : compatible_regions) {
+        const int region_index = region->region().print_object_region_id();
+        for (const LayerInterlockingDelta::Addition &addition : this->layer()->layer_interlocking.additions)
+            if (addition.region_index == region_index) {
+                polygons_append(wall_gap_polygons, to_polygons(addition.wall_gap));
+                expolygons_append(fill_bands, addition.fill_band);
+            }
+        for (const LayerInterlockingDelta::Removal &removal : this->layer()->layer_interlocking.removals)
+            if (removal.region_index == region_index) {
+                polygons_append(wall_gap_polygons, to_polygons(removal.wall_gap));
+                expolygons_append(fill_bands, removal.fill_band);
+            }
+    }
+    if (! wall_gap_polygons.empty()) {
+        clip_interlocking_walls(this->perimeters, wall_gap_polygons);
+        clip_interlocking_walls(this->thin_fills, wall_gap_polygons);
+    }
+    if (! fill_bands.empty() && fill_surfaces != nullptr)
+        fill_surfaces->append(fill_bands, stInternal);
 }
 
 #if 1

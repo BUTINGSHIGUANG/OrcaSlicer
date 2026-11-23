@@ -48,62 +48,6 @@ SliceMergeKey slice_merge_key(const Surface &surface)
     };
 }
 
-// Wide interlocking tongues are printed without their own perimeters: the tongue core is removed
-// from the surface collection handed to the perimeter generator. Its fill is added back below as a
-// sparse internal surface, so its infill continues the body's infill and reaches the receiver's cut
-// wall. Narrow tongues keep their walls (and the solid fill) for maximum bond strength.
-bool layer_has_wide_tongue(const Layer &layer)
-{
-    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
-        if (addition.wide && ! addition.core.empty())
-            return true;
-    return false;
-}
-
-SurfaceCollection without_wide_tongues(const SurfaceCollection &slices, const Layer &layer)
-{
-    Polygons removed;
-    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
-        if (addition.wide && ! addition.core.empty())
-            polygons_append(removed, to_polygons(addition.core));
-    if (removed.empty())
-        return slices;
-
-    const BoundingBox removed_bbox = get_extents(removed);
-    SurfaceCollection out;
-    out.surfaces.reserve(slices.surfaces.size());
-    for (const Surface &surface : slices.surfaces) {
-        const BoundingBox surface_bbox = get_extents(surface.expolygon);
-        if (surface_bbox.min.x() > removed_bbox.max.x() || removed_bbox.min.x() > surface_bbox.max.x() ||
-            surface_bbox.min.y() > removed_bbox.max.y() || removed_bbox.min.y() > surface_bbox.max.y()) {
-            out.surfaces.emplace_back(surface);
-            continue;
-        }
-        ExPolygons remaining = diff_ex(surface.expolygon, removed);
-        for (ExPolygon &piece : remaining) {
-            Surface copy = surface;
-            copy.expolygon = std::move(piece);
-            out.surfaces.emplace_back(std::move(copy));
-        }
-    }
-    return out;
-}
-
-// Add the wide tongue fills after the walls were generated and after fill_expolygons was derived,
-// so both the fill surfaces and the infill boundaries contain them.
-void append_wide_tongue_fill(Layer &layer)
-{
-    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions) {
-        if (! addition.wide || addition.core.empty())
-            continue;
-        if (addition.region_index < 0 || addition.region_index >= int(layer.regions().size()))
-            continue;
-        LayerRegion *region = layer.get_region(addition.region_index);
-        region->fill_surfaces.append(addition.core, stInternal);
-        expolygons_append(region->fill_expolygons, addition.core);
-    }
-}
-
 } // namespace
 
 Layer::~Layer()
@@ -512,13 +456,7 @@ void Layer::make_perimeters()
 	        
 	        if (layerms.size() == 1) {  // optimization
 	            (*layerm)->fill_surfaces.surfaces.clear();
-	            SurfaceCollection       wall_slices_storage;
-	            const SurfaceCollection *wall_slices = &(*layerm)->slices;
-	            if (layer_has_wide_tongue(*this)) {
-	                wall_slices_storage = without_wide_tongues(*wall_slices, *this);
-	                wall_slices         = &wall_slices_storage;
-	            }
-                (*layerm)->make_perimeters(*wall_slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
+                (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
 	            for (LayerRegion *group_region : layerms) {
@@ -542,9 +480,7 @@ void Layer::make_perimeters()
 	                    new_slices.append(offset_ex(entry.second, ClipperSafetyOffset), entry.second.front());
 	            }
 	            
-	            // make perimeters (without the walls of wide interlocking tongues)
-	            if (layer_has_wide_tongue(*this))
-	                new_slices = without_wide_tongues(new_slices, *this);
+	            // make perimeters
 	            SurfaceCollection fill_surfaces;
                 //BBS
                 ExPolygons fill_no_overlap;
@@ -563,8 +499,6 @@ void Layer::make_perimeters()
 	            }
 	        }
 	    }
-    // Wide interlocking tongues were kept out of the wall generator; add their sparse fill back.
-    append_wide_tongue_fill(*this);
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << " - Done";
 }
 

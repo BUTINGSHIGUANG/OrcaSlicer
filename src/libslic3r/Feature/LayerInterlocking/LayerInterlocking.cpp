@@ -258,8 +258,17 @@ struct Tongue
 {
     ExPolygons core;
     ExPolygons addition;
-    // True when the usable contact width allows treating the tongue as a wide, load-spreading
-    // connection instead of a narrow tenon.
+    // Walls that must be clipped away so the tongue is not enclosed by its own perimeters.
+    // The owner side stays empty for a narrow tongue; the receiver cut is always opened up.
+    ExPolygons owner_wall_gap;
+    ExPolygons receiver_wall_gap;
+    // Fill added back over the freed band so the infill is continuous across the contact.
+    ExPolygons owner_fill;
+    ExPolygons receiver_fill;
+    // Contact width along the band after trimming one wall thickness per side (scaled units).
+    double     width { 0. };
+    // True when the usable (trimmed) contact width allows treating the tongue as a wide,
+    // load-spreading connection instead of a narrow tenon.
     bool       wide { false };
 };
 
@@ -339,7 +348,43 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
         result.addition = result.core;
     else
         result.addition = union_ex(result.core, rim);
-    result.wide = (frame.t_max - frame.t_min) >= 4. * double(protection);
+
+    result.width = frame.t_max - frame.t_min - 2. * double(protection);
+    result.wide  = result.width >= 4. * double(protection);
+
+    // Walls to open up. The tongue is enclosed by walls on both sides: its own wall around the
+    // embedded part plus the receiver's cut wall, and the inner walls of both bodies along the
+    // contact. Widen the core by slightly more than one wall thickness so those perimeters are
+    // removed and the infill can run from one body into the other.
+    const double clip_radius = double(protection) + 0.5 * double(min_width);
+    if (clip_radius > 0.) {
+        ExPolygons band = offset_ex(result.core, float(clip_radius));
+        // Never reach the free surfaces: the outer wall must stay exactly in place.
+        if (! safe_union.empty())
+            band = intersection_ex(band, safe_union);
+        // Wide tongue: keep a short folded wall segment at both ends of the contact band, close to
+        // the outer surface / seam, so the outer wall keeps its bond to the tongue.
+        ExPolygons gap = band;
+        if (result.wide) {
+            ExPolygons fold {
+                ExPolygon(make_slab(frame, t0 - 2. * double(protection), t0 + double(protection),
+                                    frame.n_min - margin, frame.n_max + margin)),
+                ExPolygon(make_slab(frame, t1 - double(protection), t1 + 2. * double(protection),
+                                    frame.n_min - margin, frame.n_max + margin)) };
+            fold = intersection_ex(fold, band);
+            if (! fold.empty())
+                gap = diff_ex(gap, fold);
+        }
+        result.owner_wall_gap    = result.wide ? gap : ExPolygons();
+        result.receiver_wall_gap = gap;
+        // Extend the fills into the freed band. The wide tongue also adds the core itself, because
+        // the wall generator no longer leaves any infill room inside the tongue.
+        ExPolygons owner_band    = intersection_ex(gap, owner);
+        ExPolygons receiver_band = diff_ex(intersection_ex(gap, receiver), result.core);
+        if (result.wide)
+            result.owner_fill = owner_band.empty() ? result.core : union_ex(result.core, owner_band);
+        result.receiver_fill = std::move(receiver_band);
+    }
     return true;
 }
 
@@ -367,23 +412,29 @@ void capture_base_lslices(Layer &layer)
         delta.base_lslices = layer.lslices;
 }
 
-void add_tongue(Layer &owner_layer, int owner_region, ExPolygons tongue, ExPolygons core, bool wide)
+void add_tongue(Layer &owner_layer, int owner_region, ExPolygons tongue, ExPolygons core,
+                ExPolygons wall_gap, ExPolygons fill_band, bool wide)
 {
     capture_base_lslices(owner_layer);
     LayerInterlockingDelta::Addition addition;
     addition.region_index = owner_region;
     addition.polygons     = std::move(tongue);
     addition.core         = std::move(core);
+    addition.wall_gap     = std::move(wall_gap);
+    addition.fill_band    = std::move(fill_band);
     addition.wide         = wide;
     owner_layer.layer_interlocking.additions.emplace_back(std::move(addition));
 }
 
-void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal)
+void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal,
+                 ExPolygons wall_gap, ExPolygons fill_band)
 {
     capture_base_lslices(receiver_layer);
     LayerInterlockingDelta::Removal entry;
     entry.region_index = receiver_region;
     entry.polygons     = std::move(removal);
+    entry.wall_gap     = std::move(wall_gap);
+    entry.fill_band    = std::move(fill_band);
     receiver_layer.layer_interlocking.removals.emplace_back(std::move(entry));
 }
 
@@ -545,6 +596,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             // Compressed list of the layer indices that really received a tongue. Layers outside
             // these ranges are never touched by the overlay; this is the Z-section contract.
             std::vector<std::pair<size_t, size_t>> modified_ranges;
+            double width_min = std::numeric_limits<double>::max();
+            double width_max = 0.;
+            double width_sum = 0.;
+            double protection_first = 0.;
+            size_t wide_count = 0, narrow_count = 0;
 
             for (const std::pair<size_t, size_t> &layer_pair : matched) {
                 throw_if_canceled();
@@ -628,18 +684,36 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     if (tongue.wide && region_sparse_density(owner_layer, owner) <= 0.)
                         tongue.wide = false;
 
-                    ExPolygons owner_tongue  = tongue.addition;
-                    ExPolygons owner_core    = tongue.core;
-                    ExPolygons receiver_loss = tongue.core;
-                    translate(owner_tongue, Point(-owner.shift.x(), -owner.shift.y()));
-                    translate(owner_core,   Point(-owner.shift.x(), -owner.shift.y()));
-                    translate(receiver_loss, Point(-receiver.shift.x(), -receiver.shift.y()));
+                    const Point owner_inv(-owner.shift.x(), -owner.shift.y());
+                    const Point receiver_inv(-receiver.shift.x(), -receiver.shift.y());
+                    ExPolygons owner_tongue    = tongue.addition;
+                    ExPolygons owner_core      = tongue.core;
+                    ExPolygons owner_gap       = tongue.owner_wall_gap;
+                    ExPolygons owner_fill      = tongue.owner_fill;
+                    ExPolygons receiver_loss   = tongue.core;
+                    ExPolygons receiver_gap    = tongue.receiver_wall_gap;
+                    ExPolygons receiver_fill   = tongue.receiver_fill;
+                    translate(owner_tongue,  owner_inv);
+                    translate(owner_core,    owner_inv);
+                    translate(owner_gap,     owner_inv);
+                    translate(owner_fill,    owner_inv);
+                    translate(receiver_loss, receiver_inv);
+                    translate(receiver_gap,  receiver_inv);
+                    translate(receiver_fill, receiver_inv);
 
                     expolygons_append(layer_tongues_world, tongue.core);
-                    add_tongue(owner_layer, owner.region_index, std::move(owner_tongue), std::move(owner_core), tongue.wide);
-                    add_removal(recv_layer, receiver.region_index, std::move(receiver_loss));
+                    add_tongue(owner_layer, owner.region_index, std::move(owner_tongue), std::move(owner_core),
+                               std::move(owner_gap), std::move(owner_fill), tongue.wide);
+                    add_removal(recv_layer, receiver.region_index, std::move(receiver_loss),
+                                std::move(receiver_gap), std::move(receiver_fill));
                     ++tongue_count;
                     pair_used = true;
+                    if (wide_count + narrow_count == 0)
+                        protection_first = double(protection);
+                    width_min = std::min(width_min, tongue.width);
+                    width_max = std::max(width_max, tongue.width);
+                    width_sum += tongue.width;
+                    (tongue.wide ? wide_count : narrow_count) ++;
                 }
 
                 // The corridor describes exactly the contact volume of this layer: material
@@ -671,15 +745,26 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 ++pair_count;
             if (! modified_ranges.empty()) {
                 std::ostringstream ranges;
-                for (size_t i = 0; i < modified_ranges.size(); ++i) {
+                const size_t shown = std::min<size_t>(modified_ranges.size(), 8);
+                for (size_t i = 0; i < shown; ++i) {
                     if (i > 0)
                         ranges << ", ";
                     ranges << modified_ranges[i].first << ".." << modified_ranges[i].second;
                 }
+                if (modified_ranges.size() > shown)
+                    ranges << ", ... (" << modified_ranges.size() << " ranges)";
                 BOOST_LOG_TRIVIAL(info) << "Layer interlocking: " << body_a.object->model_object()->name
                                         << " region " << body_a.region_index << " <-> "
                                         << body_b.object->model_object()->name << " region " << body_b.region_index
                                         << " modified layer ranges: " << ranges.str();
+                BOOST_LOG_TRIVIAL(info) << "Layer interlocking: " << body_a.object->model_object()->name
+                                        << " regions " << body_a.region_index << "/" << body_b.region_index
+                                        << " tongue width mm: min " << double(width_min) / double(scale_(1.))
+                                        << ", max " << double(width_max) / double(scale_(1.))
+                                        << ", avg " << (narrow_count + wide_count > 0 ? width_sum / double(narrow_count + wide_count) : 0.) / double(scale_(1.))
+                                        << "; wide " << wide_count << ", narrow " << narrow_count
+                                        << "; threshold mm " << 4. * protection_first / double(scale_(1.))
+                                        << " (wall thickness " << protection_first / double(scale_(1.)) << ")";
             }
         }
     }

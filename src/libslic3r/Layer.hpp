@@ -140,6 +140,12 @@ struct LayerInterlockingDelta
         // The part of the tongue inside the receiver. It is disjoint from the owner's slice and is
         // the region the receiver gives up. Wide tongues use it as their infill area.
         ExPolygons core;
+        // Walls to remove from this region so that the tongue infill is continuous with the
+        // body's infill. Empty for a narrow tongue: its own walls stay and carry the bond.
+        ExPolygons wall_gap;
+        // Fill added back over the freed band (wide tongues): core plus the band between the
+        // body's infill boundary and the contact face.
+        ExPolygons fill_band;
         // Wide contact: the tongue is printed without its own perimeters and carries the region's
         // sparse infill instead of a solid block. Narrow contact: the tongue keeps its walls and is
         // printed solid for maximum bond strength.
@@ -151,6 +157,12 @@ struct LayerInterlockingDelta
         // Index into Layer::m_regions of the region that gives the area up.
         int       region_index { -1 };
         ExPolygons polygons;
+        // Walls to remove along the cut (always removed: the tongue must reach the receiver's
+        // infill). The short segments near the outer surface are kept for a wide tongue.
+        ExPolygons wall_gap;
+        // Band on the receiver side of the contact, added back as fill so the receiver's infill
+        // reaches the tongue.
+        ExPolygons fill_band;
     };
 
     // Pristine Layer::lslices, stored only when they cannot be reconstructed from the region raw

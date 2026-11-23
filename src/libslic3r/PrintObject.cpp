@@ -2423,11 +2423,19 @@ void PrintObject::bridge_over_infill()
                 
                 for (const LayerRegion *region : layer->regions()) {
                     // The interlocking tongue is functional material that the neighbouring body
-                    // supports on the adjoining layers. Never convert it into an internal bridge.
+                    // supports on the adjoining layers. Never convert it or the freed band around
+                    // it into an internal bridge.
                     Polygons tongue_polygons;
                     for (const LayerInterlockingDelta::Addition &addition : layer->layer_interlocking.additions)
-                        if (addition.region_index == region->region().print_object_region_id())
+                        if (addition.region_index == region->region().print_object_region_id()) {
                             polygons_append(tongue_polygons, to_polygons(addition.polygons));
+                            polygons_append(tongue_polygons, to_polygons(addition.fill_band));
+                        }
+                    for (const LayerInterlockingDelta::Removal &removal : layer->layer_interlocking.removals)
+                        if (removal.region_index == region->region().print_object_region_id())
+                            polygons_append(tongue_polygons, to_polygons(removal.fill_band));
+                    if (! layer->layer_interlocking.corridor.empty())
+                        polygons_append(tongue_polygons, to_polygons(layer->layer_interlocking.corridor));
 
                     SurfacesPtr region_internal_solids = region->fill_surfaces.filter_by_type(stInternalSolid);
                     for (const Surface *s : region_internal_solids) {
