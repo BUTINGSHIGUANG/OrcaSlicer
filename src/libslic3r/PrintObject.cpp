@@ -1473,6 +1473,11 @@ void PrintObject::detect_surfaces_type()
                         for (const LayerInterlockingDelta::Addition &addition : layer->layer_interlocking.additions)
                             if (addition.region_index == int(region_id) && ! addition.wide)
                                 expolygons_append(interlocking_solid, addition.polygons);
+                        // A narrow tongue keeps its walls; the band on the receiver side is printed
+                        // solid so those walls bond to full material instead of a few infill lines.
+                        for (const LayerInterlockingDelta::Removal &removal : layer->layer_interlocking.removals)
+                            if (removal.region_index == int(region_id) && ! removal.wide)
+                                expolygons_append(interlocking_solid, removal.fill_band);
                         if (! interlocking_solid.empty())
                             interlocking_solid = intersection_ex(interlocking_solid, layerm_slices_surfaces);
                     }

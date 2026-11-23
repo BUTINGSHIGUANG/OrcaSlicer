@@ -335,26 +335,31 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
     // both bodies' infill, and add the freed band back as fill. Wide tongues have their own
     // perimeters removed; narrow tongues keep them and only the receiver's cut is opened.
     Polygons   wall_gap_polygons;
-    ExPolygons fill_bands;
+    ExPolygons sparse_bands;
+    ExPolygons solid_bands;
     for (const LayerRegion *region : compatible_regions) {
         const int region_index = region->region().print_object_region_id();
         for (const LayerInterlockingDelta::Addition &addition : this->layer()->layer_interlocking.additions)
             if (addition.region_index == region_index) {
                 polygons_append(wall_gap_polygons, to_polygons(addition.wall_gap));
-                expolygons_append(fill_bands, addition.fill_band);
+                expolygons_append(sparse_bands, addition.fill_band);
             }
         for (const LayerInterlockingDelta::Removal &removal : this->layer()->layer_interlocking.removals)
             if (removal.region_index == region_index) {
                 polygons_append(wall_gap_polygons, to_polygons(removal.wall_gap));
-                expolygons_append(fill_bands, removal.fill_band);
+                expolygons_append(removal.wide ? sparse_bands : solid_bands, removal.fill_band);
             }
     }
     if (! wall_gap_polygons.empty()) {
         clip_interlocking_walls(this->perimeters, wall_gap_polygons);
         clip_interlocking_walls(this->thin_fills, wall_gap_polygons);
     }
-    if (! fill_bands.empty() && fill_surfaces != nullptr)
-        fill_surfaces->append(fill_bands, stInternal);
+    if (fill_surfaces != nullptr) {
+        if (! sparse_bands.empty())
+            fill_surfaces->append(sparse_bands, stInternal);
+        if (! solid_bands.empty())
+            fill_surfaces->append(solid_bands, stInternalSolid);
+    }
 }
 
 #if 1

@@ -163,6 +163,9 @@ struct LayerInterlockingDelta
         // Band on the receiver side of the contact, added back as fill so the receiver's infill
         // reaches the tongue.
         ExPolygons fill_band;
+        // Wide tongue: the band is sparse like the body's infill. Narrow tongue: the band is
+        // printed solid so the tongue's walls bond to full material, not to a few infill lines.
+        bool       wide { false };
     };
 
     // Pristine Layer::lslices, stored only when they cannot be reconstructed from the region raw

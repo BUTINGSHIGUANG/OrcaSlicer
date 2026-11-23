@@ -352,37 +352,32 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     result.width = frame.t_max - frame.t_min - 2. * double(protection);
     result.wide  = result.width >= 4. * double(protection);
 
-    // Walls to open up. The tongue is enclosed by walls on both sides: its own wall around the
-    // embedded part plus the receiver's cut wall, and the inner walls of both bodies along the
-    // contact. Widen the core by slightly more than one wall thickness so those perimeters are
-    // removed and the infill can run from one body into the other.
+    // Wide tongue: the walls around the tongue are opened up on both sides and the freed band is
+    // filled so the two bodies' infill is continuous. A narrow tongue is the opposite: both its own
+    // walls and the receiver's cut wall stay in place, so the walls themselves are stacked against
+    // each other on every layer and carry the bond instead of a few sparse infill lines.
     const double clip_radius = double(protection) + 0.5 * double(min_width);
-    if (clip_radius > 0.) {
+    if (result.wide && clip_radius > 0.) {
         ExPolygons band = offset_ex(result.core, float(clip_radius));
         // Never reach the free surfaces: the outer wall must stay exactly in place.
         if (! safe_union.empty())
             band = intersection_ex(band, safe_union);
-        // Wide tongue: keep a short folded wall segment at both ends of the contact band, close to
-        // the outer surface / seam, so the outer wall keeps its bond to the tongue.
-        ExPolygons gap = band;
-        if (result.wide) {
-            ExPolygons fold {
-                ExPolygon(make_slab(frame, t0 - 2. * double(protection), t0 + double(protection),
-                                    frame.n_min - margin, frame.n_max + margin)),
-                ExPolygon(make_slab(frame, t1 - double(protection), t1 + 2. * double(protection),
-                                    frame.n_min - margin, frame.n_max + margin)) };
-            fold = intersection_ex(fold, band);
-            if (! fold.empty())
-                gap = diff_ex(gap, fold);
-        }
-        result.owner_wall_gap    = result.wide ? gap : ExPolygons();
+        // Keep a short folded wall segment at both ends of the contact band, close to the outer
+        // surface / seam, so the outer wall keeps its bond to the tongue.
+        ExPolygons fold {
+            ExPolygon(make_slab(frame, t0 - 2. * double(protection), t0 + double(protection),
+                                frame.n_min - margin, frame.n_max + margin)),
+            ExPolygon(make_slab(frame, t1 - double(protection), t1 + 2. * double(protection),
+                                frame.n_min - margin, frame.n_max + margin)) };
+        fold = intersection_ex(fold, band);
+        ExPolygons gap = fold.empty() ? band : diff_ex(band, fold);
+        result.owner_wall_gap    = gap;
         result.receiver_wall_gap = gap;
-        // Extend the fills into the freed band. The wide tongue also adds the core itself, because
-        // the wall generator no longer leaves any infill room inside the tongue.
+        // Extend the fills into the freed band. The core itself is added as well, because the wall
+        // generator no longer leaves any infill room inside the tongue.
         ExPolygons owner_band    = intersection_ex(gap, owner);
         ExPolygons receiver_band = diff_ex(intersection_ex(gap, receiver), result.core);
-        if (result.wide)
-            result.owner_fill = owner_band.empty() ? result.core : union_ex(result.core, owner_band);
+        result.owner_fill    = owner_band.empty() ? result.core : union_ex(result.core, owner_band);
         result.receiver_fill = std::move(receiver_band);
     }
     return true;
@@ -427,7 +422,7 @@ void add_tongue(Layer &owner_layer, int owner_region, ExPolygons tongue, ExPolyg
 }
 
 void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal,
-                 ExPolygons wall_gap, ExPolygons fill_band)
+                 ExPolygons wall_gap, ExPolygons fill_band, bool wide)
 {
     capture_base_lslices(receiver_layer);
     LayerInterlockingDelta::Removal entry;
@@ -435,6 +430,7 @@ void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal,
     entry.polygons     = std::move(removal);
     entry.wall_gap     = std::move(wall_gap);
     entry.fill_band    = std::move(fill_band);
+    entry.wide         = wide;
     receiver_layer.layer_interlocking.removals.emplace_back(std::move(entry));
 }
 
@@ -705,7 +701,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     add_tongue(owner_layer, owner.region_index, std::move(owner_tongue), std::move(owner_core),
                                std::move(owner_gap), std::move(owner_fill), tongue.wide);
                     add_removal(recv_layer, receiver.region_index, std::move(receiver_loss),
-                                std::move(receiver_gap), std::move(receiver_fill));
+                                std::move(receiver_gap), std::move(receiver_fill), tongue.wide);
                     ++tongue_count;
                     pair_used = true;
                     if (wide_count + narrow_count == 0)
