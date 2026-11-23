@@ -290,18 +290,26 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     if (! zone_frame(zone, frame))
         return false;
 
-    // Wall protection at both ends of the contact band: the tongue is as wide as the overlapping
-    // contact face minus one wall thickness per side.
-    if (frame.t_max - frame.t_min - 2. * double(protection) < double(min_width))
+    // Wide contact: the tongue is as wide as the overlapping face minus one wall thickness per side,
+    // which keeps it off the free surfaces. Narrow contact (a thin strip): trim much less so the
+    // tongue and both of its walls span the whole contact patch instead of shrinking to a nub.
+    const double raw_width = frame.t_max - frame.t_min;
+    const bool   wide      = (raw_width - 2. * double(protection)) >= 4. * double(protection);
+    const double lateral_trim = wide ? double(protection) : 0.25 * double(protection);
+    if (raw_width - 2. * lateral_trim < double(min_width))
         return false;
-    const double t0 = frame.t_min + double(protection);
-    const double t1 = frame.t_max - double(protection);
+    const double t0 = frame.t_min + lateral_trim;
+    const double t1 = frame.t_max - lateral_trim;
     if (t1 <= t0)
         return false;
 
-    const double  margin = double(settings.extension) + double(min_width);
+    // A narrow tongue is also grown deeper so its walls reach into the receiver instead of folding
+    // back onto the contact face.
+    const coord_t extension = wide ? settings.extension :
+        std::max<coord_t>(settings.extension, coord_t(1.5 * double(protection)));
+    const double  margin = double(extension) + double(min_width);
     ExPolygons    slab { ExPolygon(make_slab(frame, t0, t1, frame.n_min - margin, frame.n_max + margin)) };
-    ExPolygons    candidate = intersection_ex(offset_ex(owner, float(settings.extension)), slab);
+    ExPolygons    candidate = intersection_ex(offset_ex(owner, float(extension)), slab);
     if (candidate.empty())
         return false;
 
@@ -336,7 +344,7 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     if (core.empty())
         return false;
 
-    const double min_area = double(min_width) * double(std::max<coord_t>(min_width, settings.extension / 2));
+    const double min_area = double(min_width) * double(std::max<coord_t>(min_width, extension / 2));
     if (area(core) < min_area)
         return false;
 
@@ -349,8 +357,8 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     else
         result.addition = union_ex(result.core, rim);
 
-    result.width = frame.t_max - frame.t_min - 2. * double(protection);
-    result.wide  = result.width >= 4. * double(protection);
+    result.width = raw_width - 2. * lateral_trim;
+    result.wide  = wide;
 
     // Wide tongue: the walls around the tongue are opened up on both sides and the freed band is
     // filled so the two bodies' infill is continuous. A narrow tongue is the opposite: both its own
