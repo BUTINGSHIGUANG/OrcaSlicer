@@ -48,6 +48,62 @@ SliceMergeKey slice_merge_key(const Surface &surface)
     };
 }
 
+// Wide interlocking tongues are printed without their own perimeters: the tongue core is removed
+// from the surface collection handed to the perimeter generator. Its fill is added back below as a
+// sparse internal surface, so its infill continues the body's infill and reaches the receiver's cut
+// wall. Narrow tongues keep their walls (and the solid fill) for maximum bond strength.
+bool layer_has_wide_tongue(const Layer &layer)
+{
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
+        if (addition.wide && ! addition.core.empty())
+            return true;
+    return false;
+}
+
+SurfaceCollection without_wide_tongues(const SurfaceCollection &slices, const Layer &layer)
+{
+    Polygons removed;
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
+        if (addition.wide && ! addition.core.empty())
+            polygons_append(removed, to_polygons(addition.core));
+    if (removed.empty())
+        return slices;
+
+    const BoundingBox removed_bbox = get_extents(removed);
+    SurfaceCollection out;
+    out.surfaces.reserve(slices.surfaces.size());
+    for (const Surface &surface : slices.surfaces) {
+        const BoundingBox surface_bbox = get_extents(surface.expolygon);
+        if (surface_bbox.min.x() > removed_bbox.max.x() || removed_bbox.min.x() > surface_bbox.max.x() ||
+            surface_bbox.min.y() > removed_bbox.max.y() || removed_bbox.min.y() > surface_bbox.max.y()) {
+            out.surfaces.emplace_back(surface);
+            continue;
+        }
+        ExPolygons remaining = diff_ex(surface.expolygon, removed);
+        for (ExPolygon &piece : remaining) {
+            Surface copy = surface;
+            copy.expolygon = std::move(piece);
+            out.surfaces.emplace_back(std::move(copy));
+        }
+    }
+    return out;
+}
+
+// Add the wide tongue fills after the walls were generated and after fill_expolygons was derived,
+// so both the fill surfaces and the infill boundaries contain them.
+void append_wide_tongue_fill(Layer &layer)
+{
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions) {
+        if (! addition.wide || addition.core.empty())
+            continue;
+        if (addition.region_index < 0 || addition.region_index >= int(layer.regions().size()))
+            continue;
+        LayerRegion *region = layer.get_region(addition.region_index);
+        region->fill_surfaces.append(addition.core, stInternal);
+        expolygons_append(region->fill_expolygons, addition.core);
+    }
+}
+
 } // namespace
 
 Layer::~Layer()
@@ -214,6 +270,44 @@ ExPolygons Layer::pristine_lslices() const
     return pristine_layer_slices(*this);
 }
 
+const ExPolygons& Layer::lslices_with_corridor() const
+{
+    if (! m_lslices_with_corridor_valid) {
+        if (this->layer_interlocking.corridor.empty())
+            m_lslices_with_corridor = this->lslices;
+        else
+            m_lslices_with_corridor = union_ex(this->lslices, this->layer_interlocking.corridor);
+        m_lslices_with_corridor_valid = true;
+    }
+    return m_lslices_with_corridor;
+}
+
+void Layer::invalidate_interlocking_cache()
+{
+    m_lslices_with_corridor.clear();
+    m_lslices_with_corridor_valid = false;
+    for (LayerRegion *layerm : m_regions)
+        layerm->invalidate_interlocking_cache();
+}
+
+const ExPolygons& LayerRegion::slices_with_corridor() const
+{
+    if (! m_slices_with_corridor_valid) {
+        if (m_layer->layer_interlocking.corridor.empty())
+            m_slices_with_corridor = to_expolygons(this->slices.surfaces);
+        else
+            m_slices_with_corridor = union_ex(to_expolygons(this->slices.surfaces), m_layer->layer_interlocking.corridor);
+        m_slices_with_corridor_valid = true;
+    }
+    return m_slices_with_corridor;
+}
+
+void LayerRegion::invalidate_interlocking_cache()
+{
+    m_slices_with_corridor.clear();
+    m_slices_with_corridor_valid = false;
+}
+
 // Replace lslices by the given islands, chained by the shortest travel distance like make_slices().
 static void assign_layer_lslices(Layer &layer, ExPolygons &&slices)
 {
@@ -247,6 +341,7 @@ void Layer::hide_layer_interlocking_from_slices()
         return;
     ExPolygons slices = layer_slices_base(*this);
     assign_layer_lslices(*this, std::move(slices));
+    this->invalidate_interlocking_cache();
     // The support generator also reads the region slices.
     for (LayerRegion *layerm : m_regions)
         layerm->slices.set(layerm->raw_slices, stInternal);
@@ -286,6 +381,7 @@ void Layer::show_layer_interlocking_in_slices()
         slices = union_safety_offset_ex(polygons);
     }
     assign_layer_lslices(*this, std::move(slices));
+    this->invalidate_interlocking_cache();
 
     // The walls are generated from the region slices, not from lslices. A freshly sliced layer is
     // not "typed" yet, so make_perimeters() will not restore the region slices from raw_slices;
@@ -295,6 +391,7 @@ void Layer::show_layer_interlocking_in_slices()
         interlocked_region_slices(*this, region_index, *m_regions[region_index], region_slices);
         m_regions[region_index]->slices.set(std::move(region_slices), stInternal);
     }
+    this->invalidate_interlocking_cache();
 }
 
 void Layer::reset_layer_interlocking_overlay()
@@ -304,6 +401,7 @@ void Layer::reset_layer_interlocking_overlay()
     if (this->layer_interlocking.has_geometry())
         this->hide_layer_interlocking_from_slices();
     this->layer_interlocking.clear_overlay();
+    this->invalidate_interlocking_cache();
 }
 
 void Layer::apply_layer_interlocking_overlay()
@@ -414,9 +512,19 @@ void Layer::make_perimeters()
 	        
 	        if (layerms.size() == 1) {  // optimization
 	            (*layerm)->fill_surfaces.surfaces.clear();
-                (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
+	            SurfaceCollection       wall_slices_storage;
+	            const SurfaceCollection *wall_slices = &(*layerm)->slices;
+	            if (layer_has_wide_tongue(*this)) {
+	                wall_slices_storage = without_wide_tongues(*wall_slices, *this);
+	                wall_slices         = &wall_slices_storage;
+	            }
+                (*layerm)->make_perimeters(*wall_slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
+	            for (LayerRegion *group_region : layerms) {
+	                group_region->fill_surfaces.surfaces.clear();
+	                group_region->fill_expolygons.clear();
+	            }
 	            SurfaceCollection new_slices;
 	            // Use the region with highest infill rate, as the make_perimeters() function below decides on the gap fill based on the infill existence.
 	            LayerRegion *layerm_config = layerms.front();
@@ -434,7 +542,9 @@ void Layer::make_perimeters()
 	                    new_slices.append(offset_ex(entry.second, ClipperSafetyOffset), entry.second.front());
 	            }
 	            
-	            // make perimeters
+	            // make perimeters (without the walls of wide interlocking tongues)
+	            if (layer_has_wide_tongue(*this))
+	                new_slices = without_wide_tongues(new_slices, *this);
 	            SurfaceCollection fill_surfaces;
                 //BBS
                 ExPolygons fill_no_overlap;
@@ -453,6 +563,8 @@ void Layer::make_perimeters()
 	            }
 	        }
 	    }
+    // Wide interlocking tongues were kept out of the wall generator; add their sparse fill back.
+    append_wide_tongue_fill(*this);
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << " - Done";
 }
 

@@ -221,30 +221,30 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
     // band, therefore the interlocking corridor counts as extra upper / lower coverage. Without it
     // the side walls of a tongue would be treated as overhangs / bridges. Only layers that really
     // change their slices use the corridor, so the shell layers keep their original wall paths.
+    // The corridor-extended slices are cached per layer: surface typing and wall generation ask for
+    // them several times per layer, and union_ex on the big plate polygons is expensive.
     const bool        interlocked_layer = this->layer()->layer_interlocking.has_geometry();
-    ExPolygons        lower_slices_aug;
-    ExPolygons        upper_slices_aug;
+    ExPolygons        lower_slices_pristine;
+    ExPolygons        upper_slices_pristine;
     SurfaceCollection upper_slices_same_region_aug;
 
     if (const Layer *lower_layer = this->layer()->lower_layer; lower_layer != nullptr) {
         // Cummulative sum of polygons over all the regions.
-        if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty()) {
-            lower_slices_aug = union_ex(lower_layer->lslices, lower_layer->layer_interlocking.corridor);
-            g.lower_slices   = &lower_slices_aug;
-        } else if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
+        if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty())
+            g.lower_slices = &lower_layer->lslices_with_corridor();
+        else if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
             // Untouched layer (for example a shell layer): use the neighbour as originally sliced.
-            lower_slices_aug = lower_layer->pristine_lslices();
-            g.lower_slices   = &lower_slices_aug;
+            lower_slices_pristine = lower_layer->pristine_lslices();
+            g.lower_slices        = &lower_slices_pristine;
         } else
             g.lower_slices = &lower_layer->lslices;
     }
     if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
-        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
-            upper_slices_aug = union_ex(upper_layer->lslices, upper_layer->layer_interlocking.corridor);
-            g.upper_slices   = &upper_slices_aug;
-        } else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
-            upper_slices_aug = upper_layer->pristine_lslices();
-            g.upper_slices   = &upper_slices_aug;
+        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty())
+            g.upper_slices = &upper_layer->lslices_with_corridor();
+        else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
+            upper_slices_pristine = upper_layer->pristine_lslices();
+            g.upper_slices        = &upper_slices_pristine;
         } else
             g.upper_slices = &upper_layer->lslices;
     }
@@ -255,13 +255,11 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
             upper_slices_same_region_aug.set(upper_layer->get_region(region_id)->raw_slices, stInternal);
             g.upper_slices_same_region = &upper_slices_same_region_aug;
-        } else if (! interlocked_layer || upper_layer->layer_interlocking.corridor.empty())
-            g.upper_slices_same_region = &upper_same_region;
-        else {
-            ExPolygons same_region = union_ex(to_expolygons(upper_same_region.surfaces), upper_layer->layer_interlocking.corridor);
-            upper_slices_same_region_aug.set(std::move(same_region), stInternal);
+        } else if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
+            upper_slices_same_region_aug.set(upper_layer->get_region(region_id)->slices_with_corridor(), stInternal);
             g.upper_slices_same_region = &upper_slices_same_region_aug;
-        }
+        } else
+            g.upper_slices_same_region = &upper_same_region;
     }
 
     g.layer_id              = (int)this->layer()->id();

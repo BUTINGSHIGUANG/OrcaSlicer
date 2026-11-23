@@ -100,6 +100,9 @@ public:
     //BBS
     void    simplify_infill_extrusion_entity() { simplify_entity_collection(&fills); }
     void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
+    // Region slices extended by the interlocking corridor of this layer (cached).
+    const ExPolygons& slices_with_corridor() const;
+    void    invalidate_interlocking_cache();
 private:
     void    simplify_entity_collection(ExtrusionEntityCollection* entity_collection);
     void    simplify_path(ExtrusionPath* path);
@@ -116,6 +119,9 @@ protected:
 private:
     Layer             *m_layer;
     const PrintRegion *m_region;
+
+    mutable ExPolygons m_slices_with_corridor;
+    mutable bool       m_slices_with_corridor_valid { false };
 };
 
 // Contact-face interlocking overlay shared by the layers of one plate.
@@ -128,7 +134,16 @@ struct LayerInterlockingDelta
     {
         // Index into Layer::m_regions of the region that owns the tongue.
         int       region_index { -1 };
+        // Tongue plus a small rim that lies inside the owner's own solid; it keeps the union with
+        // the owner's slice robust without changing the joined silhouette.
         ExPolygons polygons;
+        // The part of the tongue inside the receiver. It is disjoint from the owner's slice and is
+        // the region the receiver gives up. Wide tongues use it as their infill area.
+        ExPolygons core;
+        // Wide contact: the tongue is printed without its own perimeters and carries the region's
+        // sparse infill instead of a solid block. Narrow contact: the tongue keeps its walls and is
+        // printed solid for maximum bond strength.
+        bool       wide { false };
     };
 
     struct Removal
@@ -202,12 +217,17 @@ public:
     // Islands as they were sliced, without the interlocking overlay. Untouched layers use these
     // slices of their neighbours so the top / bottom shells keep their original surface typing.
     ExPolygons              pristine_lslices() const;
+    // lslices extended by the interlocking corridor (material provided by the neighbouring body).
+    // Cached: surface typing and wall generation ask for it on every layer of a contact.
+    const ExPolygons&       lslices_with_corridor() const;
     // Hide / re-apply the overlay in lslices only. The support generator must not see the tongues:
     // a tongue is supported by the neighbouring object, so it is not an overhang of its own object.
     void                    hide_layer_interlocking_from_slices();
     void                    show_layer_interlocking_in_slices();
     // Drop the overlay and restore lslices and the region slices from the pristine raw slices.
     void                    reset_layer_interlocking_overlay();
+    // Drop the derived caches whose content depends on lslices / the overlay.
+    void                    invalidate_interlocking_cache();
 
     // BBS
     ExPolygons              loverhangs;
@@ -320,6 +340,10 @@ private:
     size_t              m_id;
     PrintObject        *m_object;
     LayerRegionPtrs     m_regions;
+
+    // Derived from lslices + layer_interlocking.corridor (see lslices_with_corridor()).
+    mutable ExPolygons  m_lslices_with_corridor;
+    mutable bool        m_lslices_with_corridor_valid { false };
 };
 
 enum SupportInnerType {
