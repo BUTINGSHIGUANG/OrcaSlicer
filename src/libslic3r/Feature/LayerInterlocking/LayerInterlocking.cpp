@@ -270,6 +270,9 @@ struct Tongue
     // True when the usable (trimmed) contact width allows treating the tongue as a wide,
     // load-spreading connection instead of a narrow tenon.
     bool       wide { false };
+    // Narrow contact whose face is too short for two tongues: the owner takes the whole face on
+    // this layer and the receiver does not extend back (it does on the next layer).
+    bool       full_band { false };
 };
 
 // Tongue of the owner that reaches into the receiver across one contact band.
@@ -279,12 +282,13 @@ struct Tongue
 // the others, which shows up as a bulge and as a staggered outer surface. Gapped contacts are
 // therefore not bridged; the tongue is rooted on the owner by a rim that lies inside the owner.
 //
-// `safe_union` is the union of both bodies eroded by one wall thickness. Keeping the tongue inside
-// it guarantees that no free surface of the joined bodies is cut or covered: the visible outline is
-// identical on interlocked and untouched layers.
+// `safe_union` is the union of both bodies eroded by one wall thickness. Keeping a wide tongue
+// inside it guarantees that no free surface of the joined bodies is cut or covered: the visible
+// outline is identical on interlocked and untouched layers. It may be empty for a narrow contact,
+// which only hands receiver material over to the owner and therefore cannot change the outline.
 bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPolygon &zone,
                  const ExPolygons &safe_union, const Settings &settings, coord_t protection,
-                 coord_t min_width, Tongue &result)
+                 coord_t min_width, int half, Tongue &result)
 {
     ZoneFrame frame;
     if (! zone_frame(zone, frame))
@@ -306,10 +310,10 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     const coord_t extension = wide ? settings.extension :
         std::max<coord_t>(settings.extension, coord_t(1.5 * double(protection)));
     const double  margin = double(extension) + double(min_width);
-    ExPolygons    slab { ExPolygon(make_slab(frame, t0, t1, frame.n_min - margin, frame.n_max + margin)) };
 
     ExPolygons core;
     if (wide) {
+        ExPolygons slab { ExPolygon(make_slab(frame, t0, t1, frame.n_min - margin, frame.n_max + margin)) };
         // The tongue stays inside the receiver's solid and one wall away from every free surface:
         // the union of the two bodies is unchanged and the outline is identical.
         ExPolygons candidate = intersection_ex(offset_ex(owner, float(extension)), slab);
@@ -318,22 +322,40 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
         core = intersection_ex(candidate, receiver);
         if (core.empty())
             return false;
-        if (! safe_union.empty())
-            core = intersection_ex(core, safe_union);
+        // A joined body thinner than two walls has no interior left for a wide tongue.
+        if (safe_union.empty())
+            return false;
+        core = intersection_ex(core, safe_union);
         if (core.empty())
             return false;
         // A receiver that is thinner than two wall thicknesses has no room for such a tongue.
         if (protection > 0 && offset_ex(receiver, -float(protection)).empty())
             return false;
     } else {
-        // Narrow contact: the owner takes over the receiver's material along the contact band, all
-        // the way to the receiver's own edge (including its wall position). The owner's perimeter
-        // therefore runs continuously from the owner's body through the seam and along the other
-        // body's edge; on the next layer the direction swaps. The union is unchanged because the
-        // band is receiver material, so the outer surface stays at exactly the same place, and both
-        // bodies' walls alternate over the same wall band instead of a single bridging infill line.
-        const double band_radius = std::max(1.5 * double(protection), double(min_width));
-        core = intersection_ex(offset_ex(zone, float(band_radius)), receiver);
+        // Narrow contact: the owner takes over a band of the receiver's material along the contact
+        // face, as deep as the configured tongue extension (at least 1.5 wall thicknesses). The
+        // owner's inner and outer walls then run continuously from its own body through the seam
+        // and into the other body, and the receiver's cut wall runs along them: wall against wall
+        // over the whole tongue instead of a single bridging infill line.
+        //
+        // The contact face is split lengthwise: this call takes one half, the reverse call takes the
+        // other half for the receiver, so both bodies' walls extend into each other on the same
+        // layer and the ownership of each half alternates from layer to layer. A face too short for
+        // two printable tongues is taken as a whole; only the owner extends on this layer.
+        double       nt0 = t0, nt1 = t1;
+        const double half_len = 0.5 * (t1 - t0);
+        if (half_len >= 2. * double(min_width)) {
+            const double mid = 0.5 * (t0 + t1);
+            if (half == 0)
+                nt1 = mid;
+            else
+                nt0 = mid;
+        } else if (half > 0)
+            return false;
+        else
+            result.full_band = true;
+        ExPolygons slab { ExPolygon(make_slab(frame, nt0, nt1, frame.n_min - margin, frame.n_max + margin)) };
+        core = intersection_ex(offset_ex(zone, float(extension)), receiver);
         core = intersection_ex(core, slab);
         if (core.empty())
             return false;
@@ -356,7 +378,11 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     if (core.empty())
         return false;
 
-    const double min_area = double(min_width) * double(std::max<coord_t>(min_width, extension / 2));
+    // A narrow tongue is a thin walled strip, so its area is judged per unit of depth rather than
+    // by the (possibly long) extension.
+    const double min_area = wide ?
+        double(min_width) * double(std::max<coord_t>(min_width, extension / 2)) :
+        double(min_width) * double(std::max<coord_t>(min_width, protection));
     if (area(core) < min_area)
         return false;
 
@@ -585,6 +611,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
     // A zero contact distance still has to join contours that touch exactly; one scaled epsilon of
     // tolerance keeps that case working while behaving like "touching only".
     const coord_t detect_distance = std::max<coord_t>(settings.distance, coord_t(SCALED_EPSILON));
+    // The actual interlocking band is measured at the real contact, not at the (possibly very
+    // large) detection distance. Using the detection distance here would merge a visible gap into
+    // the contact area and hide narrow, thin-strip contacts.
+    const coord_t contact_distance = settings.distance > 0 ?
+        std::min<coord_t>(settings.distance, coord_t(scale_(0.15))) : coord_t(SCALED_EPSILON);
 
     for (size_t first = 0; first + 1 < bodies.size(); ++ first) {
         for (size_t second = first + 1; second < bodies.size(); ++ second) {
@@ -616,7 +647,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             double width_max = 0.;
             double width_sum = 0.;
             double protection_first = 0.;
-            size_t wide_count = 0, narrow_count = 0;
+            size_t wide_count = 0, narrow_count = 0, full_band_count = 0;
 
             for (const std::pair<size_t, size_t> &layer_pair : matched) {
                 throw_if_canceled();
@@ -646,8 +677,12 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     continue;
                 }
 
-                ExPolygons contact = intersection_ex(offset_ex(slices_a, float(detect_distance)),
-                                                     offset_ex(slices_b, float(detect_distance)));
+                // The configured contact distance only decides which bodies are paired. The tongue
+                // geometry and the wide/narrow decision use the band where the bodies really touch:
+                // a large detection distance would otherwise turn a small touching strip into a
+                // huge "contact" area and classify it as a wide contact.
+                ExPolygons contact = intersection_ex(offset_ex(slices_a, float(contact_distance)),
+                                                     offset_ex(slices_b, float(contact_distance)));
                 if (contact.empty()) {
                     contact_run = 0;
                     continue;
@@ -671,17 +706,14 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 const coord_t protection = std::max(region_wall_protection(layer_a, body_a), region_wall_protection(layer_b, body_b));
                 const coord_t min_width  = std::max(region_min_width(layer_a, body_a), region_min_width(layer_b, body_b));
 
-                // One wall thickness inside the joined silhouette. A tongue that touches a free
-                // surface would replace the outer wall; a tongue that fills the gap between the
-                // bodies would raise the silhouette. Both are forbidden, so the visible outline is
-                // identical on every layer.
+                // One wall thickness inside the joined silhouette, used by wide tongues only: a
+                // tongue that touches a free surface would replace the outer wall, and one that
+                // fills the gap between the bodies would raise the silhouette. A narrow contact
+                // only moves material from one body to the other, so it does not need this margin
+                // and also works on bodies thinner than two walls.
                 ExPolygons safe_union = union_ex(slices_a, slices_b);
                 if (protection > 0)
                     safe_union = offset_ex(safe_union, -float(protection));
-                if (safe_union.empty()) {
-                    ++no_tongue_layers;
-                    continue;
-                }
 
                 Body  &owner       = a_owns ? body_a : body_b;
                 Body  &receiver    = a_owns ? body_b : body_a;
@@ -693,12 +725,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 ExPolygons layer_tongues_world;
                 for (const ExPolygon &zone : contact) {
                     Tongue tongue;
-                    if (! make_tongue(owner_world, receiver_world, zone, safe_union, settings, protection, min_width, tongue))
+                    if (! make_tongue(owner_world, receiver_world, zone, safe_union, settings, protection, min_width, 0, tongue))
                         continue;
                     // A wide tongue is filled with the region's sparse infill. Without any sparse
                     // infill the tongue would stay empty, so keep the solid tenon instead.
                     if (tongue.wide && region_sparse_density(owner_layer, owner) <= 0.)
                         tongue.wide = false;
+
+                    // Narrow contact: the takeover must work in both directions on the same layer.
+                    // The receiver simultaneously takes the complementary band from the owner, so
+                    // each body's inner/outer walls run from its own body into the other body and
+                    // the two lapped bands alternate ownership across the seam.
+                    Tongue reverse;
+                    const bool has_reverse = ! tongue.wide && ! tongue.full_band &&
+                        make_tongue(receiver_world, owner_world, zone, safe_union, settings, protection, min_width, 1, reverse) &&
+                        ! reverse.wide;
 
                     const Point owner_inv(-owner.shift.x(), -owner.shift.y());
                     const Point receiver_inv(-receiver.shift.x(), -receiver.shift.y());
@@ -717,6 +758,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     translate(receiver_gap,  receiver_inv);
                     translate(receiver_fill, receiver_inv);
 
+                    ExPolygons reverse_add, reverse_core_new, reverse_core_old;
+                    if (has_reverse) {
+                        reverse_add      = reverse.addition;
+                        reverse_core_new = reverse.core;
+                        reverse_core_old = reverse.core;
+                        translate(reverse_add,      receiver_inv);
+                        translate(reverse_core_new, receiver_inv);
+                        translate(reverse_core_old, owner_inv);
+                        // The rim that roots each tongue in its own body crosses the seam and may
+                        // overlap the complementary band. Clip it so no volume is owned twice and
+                        // the two regions stay disjoint.
+                        owner_tongue = diff_ex(owner_tongue, reverse_core_old);
+                        reverse_add  = diff_ex(reverse_add,  receiver_loss);
+                    }
+
                     expolygons_append(layer_tongues_world, tongue.core);
                     add_tongue(owner_layer, owner.region_index, std::move(owner_tongue), std::move(owner_core),
                                std::move(owner_gap), std::move(owner_fill), tongue.wide);
@@ -724,12 +780,22 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                                 std::move(receiver_gap), std::move(receiver_fill), tongue.wide);
                     ++tongue_count;
                     pair_used = true;
+                    if (has_reverse) {
+                        expolygons_append(layer_tongues_world, reverse.core);
+                        add_tongue(recv_layer, receiver.region_index, std::move(reverse_add),
+                                   std::move(reverse_core_new), ExPolygons(), ExPolygons(), false);
+                        add_removal(owner_layer, owner.region_index, std::move(reverse_core_old),
+                                    ExPolygons(), ExPolygons(), false);
+                        ++tongue_count;
+                    }
                     if (wide_count + narrow_count == 0)
                         protection_first = double(protection);
                     width_min = std::min(width_min, tongue.width);
                     width_max = std::max(width_max, tongue.width);
                     width_sum += tongue.width;
                     (tongue.wide ? wide_count : narrow_count) ++;
+                    if (tongue.full_band)
+                        ++full_band_count;
                 }
 
                 // The corridor describes exactly the contact volume of this layer: material
@@ -779,6 +845,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                                         << ", max " << double(width_max) / double(scale_(1.))
                                         << ", avg " << (narrow_count + wide_count > 0 ? width_sum / double(narrow_count + wide_count) : 0.) / double(scale_(1.))
                                         << "; wide " << wide_count << ", narrow " << narrow_count
+                                        << " (whole-face " << full_band_count << ")"
                                         << "; threshold mm " << 4. * protection_first / double(scale_(1.))
                                         << " (wall thickness " << protection_first / double(scale_(1.)) << ")";
             }
