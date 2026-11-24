@@ -251,6 +251,73 @@ Polygon make_slab(const ZoneFrame &frame, double t0, double t1, double n0, doubl
     return slab;
 }
 
+// Center and principal direction of the polygons (same construction as zone_frame()).
+bool frame_of(const ExPolygons &polys, ZoneFrame &frame)
+{
+    double sum_x = 0., sum_y = 0.;
+    size_t count = 0;
+    for (const ExPolygon &poly : polys) {
+        auto accumulate = [&sum_x, &sum_y, &count](const Polygon &polygon) {
+            for (const Point &point : polygon.points) {
+                sum_x += double(point.x());
+                sum_y += double(point.y());
+                ++count;
+            }
+        };
+        accumulate(poly.contour);
+        for (const Polygon &hole : poly.holes)
+            accumulate(hole);
+    }
+    if (count < 3)
+        return false;
+
+    const double cx = sum_x / double(count);
+    const double cy = sum_y / double(count);
+    double cxx = 0., cxy = 0., cyy = 0.;
+    for (const ExPolygon &poly : polys) {
+        auto accumulate_covariance = [&cx, &cy, &cxx, &cxy, &cyy](const Polygon &polygon) {
+            for (const Point &point : polygon.points) {
+                const double dx = double(point.x()) - cx;
+                const double dy = double(point.y()) - cy;
+                cxx += dx * dx;
+                cxy += dx * dy;
+                cyy += dy * dy;
+            }
+        };
+        accumulate_covariance(poly.contour);
+        for (const Polygon &hole : poly.holes)
+            accumulate_covariance(hole);
+    }
+    const double angle = 0.5 * std::atan2(2. * cxy, cxx - cyy);
+    frame.center = Vec2d(cx, cy);
+    frame.axis   = Vec2d(std::cos(angle), std::sin(angle));
+    return true;
+}
+
+// Extent of the polygons along the axis of a contact frame.
+bool frame_extent(const ExPolygons &polys, const ZoneFrame &frame, double &t_min, double &t_max)
+{
+    t_min = std::numeric_limits<double>::max();
+    t_max = std::numeric_limits<double>::lowest();
+    bool any = false;
+    auto project = [&frame, &t_min, &t_max, &any](const Polygon &polygon) {
+        for (const Point &point : polygon.points) {
+            const double dx = double(point.x()) - frame.center.x();
+            const double dy = double(point.y()) - frame.center.y();
+            const double t  = dx * frame.axis.x() + dy * frame.axis.y();
+            t_min = std::min(t_min, t);
+            t_max = std::max(t_max, t);
+            any   = true;
+        }
+    };
+    for (const ExPolygon &poly : polys) {
+        project(poly.contour);
+        for (const Polygon &hole : poly.holes)
+            project(hole);
+    }
+    return any && t_max > t_min;
+}
+
 // Result of one contact band: `core` is the material taken from the receiver, `addition` is the
 // same region grown by a tiny rim inside the owner so that the union with the owner's slice is
 // robust (the rim is owner material already, so the union of both bodies does not change).
@@ -326,15 +393,64 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
         if (protection > 0 && offset_ex(receiver, -float(protection)).empty())
             return false;
     } else {
-        // Narrow contact: the owner takes over the receiver's material along the contact band, all
-        // the way to the receiver's own edge (including its wall position). The owner's perimeter
-        // therefore runs continuously from the owner's body through the seam and along the other
-        // body's edge; on the next layer the direction swaps. The union is unchanged because the
-        // band is receiver material, so the outer surface stays at exactly the same place, and both
-        // bodies' walls alternate over the same wall band instead of a single bridging infill line.
-        const double band_radius = std::max(1.5 * double(protection), double(min_width));
-        core = intersection_ex(offset_ex(zone, float(band_radius)), receiver);
-        core = intersection_ex(core, slab);
+        // Narrow contact. The owner's outer and inner walls continue straight through the seam into
+        // the receiver's interior for `extension`, over the height of the contact face; on the next
+        // layer the receiver extends into the owner instead. The receiver's walls are cut back
+        // around the tongue and run along it, so the bond is wall against wall over the whole
+        // tongue instead of the single wall pair of a plain butt joint.
+        //
+        // Only interior material changes hands. The receiver keeps the rim of its outer wall along
+        // every free edge, so the outer wall loops of both bodies keep exactly their original paths
+        // on the visible surface. The rim along the seam itself is handed over as well; otherwise
+        // that wall would separate the tongue from the owner's body.
+        ExPolygons interior = offset_ex(receiver, -float(min_width));
+        if (interior.empty())
+            return false;
+        // The real contact face: where both bodies meet, inside the joined silhouette far enough
+        // to exclude the free edges at both ends of the face. Normally the receiver keeps both of
+        // its walls along those edges (`safe_union` is one wall thickness inside the silhouette).
+        // On a face too short for that the receiver keeps only its outer wall and the tongue is
+        // reduced to its own outer walls. The tongue follows the direction of the real face, which
+        // on a short contact can differ from the principal direction of the whole contact zone.
+        const float      contact_tol = float(scale_(0.2));
+        const ExPolygons near_both   = intersection_ex(offset_ex(owner, contact_tol), offset_ex(receiver, contact_tol));
+        const ExPolygons vicinity    = offset_ex(zone, float(min_width));
+        // Height of the face along its own direction; the extent across the face is only the
+        // tolerance band of the contact and carries no information.
+        auto measure = [&near_both, &vicinity, &min_width, &frame](const ExPolygons &inside, ExPolygons &face_core,
+                                                                   ZoneFrame &face_frame, double &face_t0, double &face_t1,
+                                                                   double &face_n0, double &face_n1) {
+            ExPolygons candidate = intersection_ex(intersection_ex(near_both, inside), vicinity);
+            if (! frame_of(candidate, face_frame))
+                return false;
+            // A short face is nearly square, so its principal direction is unreliable; the face
+            // runs along the contact zone.
+            if (std::abs(face_frame.axis.dot(frame.axis)) < 0.7071)
+                face_frame.axis = frame.axis;
+            ZoneFrame normal_frame = face_frame;
+            normal_frame.axis      = Vec2d(-face_frame.axis.y(), face_frame.axis.x());
+            if (! frame_extent(candidate, face_frame, face_t0, face_t1) ||
+                ! frame_extent(candidate, normal_frame, face_n0, face_n1) ||
+                face_t1 - face_t0 < double(min_width))
+                return false;
+            face_core = std::move(candidate);
+            return true;
+        };
+        ExPolygons face_core;
+        ZoneFrame  face_frame;
+        double     face_t0 = 0., face_t1 = 0., face_n0 = 0., face_n1 = 0.;
+        if (! measure(safe_union, face_core, face_frame, face_t0, face_t1, face_n0, face_n1) &&
+            ! measure(offset_ex(union_ex(owner, receiver), -float(min_width)),
+                      face_core, face_frame, face_t0, face_t1, face_n0, face_n1))
+            return false;
+        const ExPolygons face_slab { ExPolygon(make_slab(face_frame, face_t0, face_t1,
+                                                         face_n0 - margin, face_n1 + margin)) };
+        // The receiver's wall along the seam, over the height of the face only.
+        ExPolygons seam_rim = intersection_ex(receiver, offset_ex(face_core, float(min_width) + float(SCALED_EPSILON)));
+        seam_rim             = intersection_ex(seam_rim, face_slab);
+        const ExPolygons allowed = union_ex(interior, seam_rim);
+        core = intersection_ex(allowed, offset_ex(zone, float(extension)));
+        core = intersection_ex(core, face_slab);
         if (core.empty())
             return false;
     }
@@ -356,7 +472,9 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
     if (core.empty())
         return false;
 
-    const double min_area = double(min_width) * double(std::max<coord_t>(min_width, extension / 2));
+    const double min_area = wide ?
+        double(min_width) * double(std::max<coord_t>(min_width, extension / 2)) :
+        double(min_width) * double(std::max<coord_t>(min_width, protection));
     if (area(core) < min_area)
         return false;
 
@@ -585,6 +703,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
     // A zero contact distance still has to join contours that touch exactly; one scaled epsilon of
     // tolerance keeps that case working while behaving like "touching only".
     const coord_t detect_distance = std::max<coord_t>(settings.distance, coord_t(SCALED_EPSILON));
+    // The configured contact distance only decides which bodies are paired. The interlocking band
+    // and the wide / narrow decision are measured where the bodies really touch: with a large
+    // detection distance a small butt joint would otherwise grow into a "wide" contact.
+    const coord_t contact_distance = settings.distance > 0 ?
+        std::min<coord_t>(settings.distance, coord_t(scale_(0.15))) : coord_t(SCALED_EPSILON);
 
     for (size_t first = 0; first + 1 < bodies.size(); ++ first) {
         for (size_t second = first + 1; second < bodies.size(); ++ second) {
@@ -646,8 +769,8 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     continue;
                 }
 
-                ExPolygons contact = intersection_ex(offset_ex(slices_a, float(detect_distance)),
-                                                     offset_ex(slices_b, float(detect_distance)));
+                ExPolygons contact = intersection_ex(offset_ex(slices_a, float(contact_distance)),
+                                                     offset_ex(slices_b, float(contact_distance)));
                 if (contact.empty()) {
                     contact_run = 0;
                     continue;
