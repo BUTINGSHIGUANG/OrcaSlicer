@@ -289,7 +289,7 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
 
     if (const Layer *lower_layer = this->layer()->lower_layer; lower_layer != nullptr) {
         // Cummulative sum of polygons over all the regions.
-        if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty())
+        if (interlocked_layer && lower_layer->layer_interlocking.has_coverage())
             g.lower_slices = &lower_layer->lslices_with_corridor();
         else if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
             // Untouched layer (for example a shell layer): use the neighbour as originally sliced.
@@ -299,7 +299,7 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
             g.lower_slices = &lower_layer->lslices;
     }
     if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
-        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty())
+        if (interlocked_layer && upper_layer->layer_interlocking.has_coverage())
             g.upper_slices = &upper_layer->lslices_with_corridor();
         else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
             upper_slices_pristine = upper_layer->pristine_lslices();
@@ -311,10 +311,14 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
     int region_id = this->region().print_object_region_id();
     if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
         const SurfaceCollection &upper_same_region = upper_layer->get_region(region_id)->slices;
-        if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
+        // The perimeter generator only reads this collection when interface shells are enabled, and
+        // building it costs a union per call, so skip it otherwise.
+        if (! object_config.interface_shells) {
+            g.upper_slices_same_region = &upper_same_region;
+        } else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
             upper_slices_same_region_aug.set(upper_layer->get_region(region_id)->raw_slices, stInternal);
             g.upper_slices_same_region = &upper_slices_same_region_aug;
-        } else if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
+        } else if (interlocked_layer && upper_layer->layer_interlocking.has_coverage()) {
             upper_slices_same_region_aug.set(upper_layer->get_region(region_id)->slices_with_corridor(), stInternal);
             g.upper_slices_same_region = &upper_slices_same_region_aug;
         } else

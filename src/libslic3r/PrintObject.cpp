@@ -1489,7 +1489,7 @@ void PrintObject::detect_surfaces_type()
                         // The corridor of the upper layer is material of the joined body as well,
                         // so the tongue is not exposed at the contact face.
                         ExPolygons upper_slices;
-                        if (interlocked_layer && ! upper_layer->layer_interlocking.corridor.empty()) {
+                        if (interlocked_layer && upper_layer->layer_interlocking.has_coverage()) {
                             const ExPolygons &upper_coverage = interface_shells ?
                                 upper_layer->m_regions[region_id]->slices_with_corridor() :
                                 upper_layer->lslices_with_corridor();
@@ -1534,7 +1534,7 @@ void PrintObject::detect_surfaces_type()
                             // Untouched layer: compare against the neighbour as originally sliced.
                             lower_pristine = lower_layer->pristine_lslices();
                             lower_base     = &lower_pristine;
-                        } else if (interlocked_layer && ! lower_layer->layer_interlocking.corridor.empty())
+                        } else if (interlocked_layer && lower_layer->layer_interlocking.has_coverage())
                             lower_base = &lower_layer->lslices_with_corridor();
                         surfaces_append(
                             bottom,
@@ -2027,6 +2027,15 @@ void PrintObject::discover_vertical_shells()
                         if (cache.holes.empty()) {
                             for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id)
                                 polygons_append(cache.holes, to_polygons(layer.regions()[region_id]->fill_expolygons));
+                            // Contact-face interlocking: the material of the neighbouring body backs
+                            // the infill of this object exactly like its own infill does, so the tongues
+                            // and the infill next to them must not be filled solid by the vertical shell
+                            // check. Parts of one object already see each other's infill here; separate
+                            // objects on the plate only through the interlocking coverage.
+                            if (! layer.layer_interlocking.corridor.empty())
+                                polygons_append(cache.holes, to_polygons(layer.layer_interlocking.corridor));
+                            if (layer.layer_interlocking.contact_zone)
+                                polygons_append(cache.holes, to_polygons(*layer.layer_interlocking.contact_zone));
                         }
                     }
                 });
@@ -2441,6 +2450,8 @@ void PrintObject::bridge_over_infill()
                             polygons_append(tongue_polygons, to_polygons(removal.fill_band));
                     if (! layer->layer_interlocking.corridor.empty())
                         polygons_append(tongue_polygons, to_polygons(layer->layer_interlocking.corridor));
+                    if (layer->layer_interlocking.contact_zone)
+                        polygons_append(tongue_polygons, to_polygons(*layer->layer_interlocking.contact_zone));
 
                     SurfacesPtr region_internal_solids = region->fill_surfaces.filter_by_type(stInternalSolid);
                     for (const Surface *s : region_internal_solids) {

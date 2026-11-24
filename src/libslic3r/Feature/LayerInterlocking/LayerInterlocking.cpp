@@ -15,6 +15,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -572,6 +573,38 @@ void add_removal(Layer &receiver_layer, int receiver_region, ExPolygons removal,
     receiver_layer.layer_interlocking.removals.emplace_back(std::move(entry));
 }
 
+// Pristine slices of a body with the overlay that other contact faces have already written on this
+// layer: what earlier faces handed to it is added, what they took from it is gone. A body that is
+// touched by several others therefore keeps a single owner per spot; a face that is planned later
+// works with what is left instead of with slices that have already been handed out.
+ExPolygons body_slices_now(const Body &body, const Layer &layer, ExPolygons &&pristine)
+{
+    if (! layer.layer_interlocking.has_geometry())
+        return std::move(pristine);
+
+    ExPolygons added, removed;
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
+        if (addition.region_index == body.region_index)
+            expolygons_append(added, addition.polygons);
+    for (const LayerInterlockingDelta::Removal &removal : layer.layer_interlocking.removals)
+        if (removal.region_index == body.region_index)
+            expolygons_append(removed, removal.polygons);
+    if (added.empty() && removed.empty())
+        return std::move(pristine);
+
+    // The overlay is stored in object coordinates.
+    translate(added, body.shift);
+    translate(removed, body.shift);
+    ExPolygons out = std::move(pristine);
+    if (! added.empty()) {
+        expolygons_append(out, std::move(added));
+        out = union_ex(out);
+    }
+    if (! removed.empty())
+        out = diff_ex(out, removed);
+    return out;
+}
+
 // Extend the interlocking corridor of one layer. The corridor is the union of the tongues of a
 // whole contact run and is used by surface typing and wall generation as internal coverage.
 void add_corridor(Layer &layer, const ExPolygons &corridor)
@@ -585,6 +618,20 @@ void add_corridor(Layer &layer, const ExPolygons &corridor)
         expolygons_append(target, corridor);
         target = union_ex(target);
     }
+}
+
+// Record the contact zone of one layer on both bodies that share it. A layer that takes part in
+// several contacts merges the zones; the zone is only backing information and never changes
+// geometry.
+void add_contact_zone(Layer &layer, const std::shared_ptr<const ExPolygons> &zone)
+{
+    if (! zone || zone->empty())
+        return;
+    const std::shared_ptr<const ExPolygons> &current = layer.layer_interlocking.contact_zone;
+    if (! current)
+        layer.layer_interlocking.contact_zone = zone;
+    else if (current != zone)
+        layer.layer_interlocking.contact_zone = std::make_shared<const ExPolygons>(union_ex(*current, *zone));
 }
 
 // Matching layers of two objects, by overlapping Z range and similar layer height.
@@ -675,11 +722,13 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
     if (bodies.size() < 2)
         return false;
 
-    // Stable order by (object ID, region index): the phase of every pair must not depend on
-    // traversal order.
+    // Stable order by (model object ID, region index): the starting direction of every pair must not
+    // depend on the traversal order. PrintObject::get_id() cannot be used here, it is only assigned
+    // when the G-code is exported and is uninitialized while slicing.
     std::sort(bodies.begin(), bodies.end(), [](const Body &lhs, const Body &rhs) {
-        return lhs.object->get_id() != rhs.object->get_id() ?
-            lhs.object->get_id() < rhs.object->get_id() : lhs.region_index < rhs.region_index;
+        const size_t lhs_id = lhs.object->model_object()->id().id;
+        const size_t rhs_id = rhs.object->model_object()->id().id;
+        return lhs_id != rhs_id ? lhs_id < rhs_id : lhs.region_index < rhs.region_index;
     });
 
     // Plan from the pristine slices every time. Removing the previous overlay first makes the stage
@@ -729,8 +778,8 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             if (matched.empty())
                 continue;
 
-            bool pair_used  = false;
-            int  contact_run = 0;
+            bool pair_used     = false;
+            int  contact_layers = 0;
             size_t no_tongue_layers = 0;
             // Compressed list of the layer indices that really received a tongue. Layers outside
             // these ranges are never touched by the overlay; this is the Z-section contract.
@@ -741,6 +790,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             double protection_first = 0.;
             size_t wide_count = 0, narrow_count = 0;
 
+            // Tongues of the previous contact layer, in world coordinates. Together with the tongues
+            // of the current layer they form the contact zone of this layer (see
+            // LayerInterlockingDelta::contact_zone).
+            ExPolygons previous_cores;
+
             for (const std::pair<size_t, size_t> &layer_pair : matched) {
                 throw_if_canceled();
                 Layer &layer_a = *body_layer(body_a, layer_pair.first);
@@ -750,7 +804,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 // must print exactly as without this feature.
                 if (body_in_shell_layers(body_a, layer_a, layer_pair.first) ||
                     body_in_shell_layers(body_b, layer_b, layer_pair.second)) {
-                    contact_run = 0;
+                    previous_cores.clear();
                     ++shell_layers;
                     continue;
                 }
@@ -758,21 +812,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 ExPolygons slices_a = body_slices(body_a, layer_a);
                 ExPolygons slices_b = body_slices(body_b, layer_b);
                 if (slices_a.empty() || slices_b.empty()) {
-                    contact_run = 0;
+                    previous_cores.clear();
                     continue;
                 }
 
                 const BoundingBox bbox_a = get_extents(slices_a);
                 const BoundingBox bbox_b = get_extents(slices_b);
                 if (! bbox_overlaps(bbox_a.inflated(coordf_t(detect_distance)), bbox_b)) {
-                    contact_run = 0;
+                    previous_cores.clear();
                     continue;
                 }
 
                 ExPolygons contact = intersection_ex(offset_ex(slices_a, float(contact_distance)),
                                                      offset_ex(slices_b, float(contact_distance)));
                 if (contact.empty()) {
-                    contact_run = 0;
+                    previous_cores.clear();
                     continue;
                 }
 
@@ -783,13 +837,17 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 const double     eps_area = double(scale_(0.02)) * double(scale_(0.02));
                 if (area(overlap) > eps_area) {
                     ++overlapping_layers;
-                    contact_run = 0;
+                    previous_cores.clear();
                     continue;
                 }
 
-                // From here on this layer belongs to the current contact run.
-                const bool a_owns = ((contact_run / settings.layers_per_side) % 2) == 0;
-                ++contact_run;
+                // The direction alternates over the contact layers of this contact face only, and
+                // nothing outside the two bodies of this face takes part in the count: a body that
+                // touches two others on two separate faces runs two independent two-sided
+                // alternations. The count is not reset where the contact is interrupted, so the two
+                // bodies keep taking turns in Z across a few layers without contact as well.
+                const bool a_owns = ((contact_layers / settings.layers_per_side) % 2) == 0;
+                ++contact_layers;
 
                 const coord_t protection = std::max(region_wall_protection(layer_a, body_a), region_wall_protection(layer_b, body_b));
                 const coord_t min_width  = std::max(region_min_width(layer_a, body_a), region_min_width(layer_b, body_b));
@@ -798,20 +856,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 // surface would replace the outer wall; a tongue that fills the gap between the
                 // bodies would raise the silhouette. Both are forbidden, so the visible outline is
                 // identical on every layer.
-                ExPolygons safe_union = union_ex(slices_a, slices_b);
-                if (protection > 0)
-                    safe_union = offset_ex(safe_union, -float(protection));
-                if (safe_union.empty()) {
-                    ++no_tongue_layers;
-                    continue;
-                }
-
                 Body  &owner       = a_owns ? body_a : body_b;
                 Body  &receiver    = a_owns ? body_b : body_a;
                 Layer &owner_layer = a_owns ? layer_a : layer_b;
                 Layer &recv_layer  = a_owns ? layer_b : layer_a;
-                const ExPolygons &owner_world    = a_owns ? slices_a : slices_b;
-                const ExPolygons &receiver_world = a_owns ? slices_b : slices_a;
+                ExPolygons owner_world    = body_slices_now(owner, owner_layer, ExPolygons(a_owns ? slices_a : slices_b));
+                ExPolygons receiver_world = body_slices_now(receiver, recv_layer, ExPolygons(a_owns ? slices_b : slices_a));
+
+                ExPolygons safe_union = union_ex(owner_world, receiver_world);
+                if (protection > 0)
+                    safe_union = offset_ex(safe_union, -float(protection));
+                if (safe_union.empty()) {
+                    ++no_tongue_layers;
+                    previous_cores.clear();
+                    continue;
+                }
 
                 ExPolygons layer_tongues_world;
                 for (const ExPolygon &zone : contact) {
@@ -870,6 +929,28 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 } else
                     ++no_tongue_layers;
 
+                // The contact zone of this layer is made of the tongues of this and of the previous
+                // layer: the two alternate, so together they cover both sides of the seam. It is
+                // kept inside the joined silhouette, therefore it never covers an outer wall or an
+                // overhang of either body.
+                ExPolygons zone_cores = previous_cores;
+                expolygons_append(zone_cores, layer_tongues_world);
+                if (! zone_cores.empty()) {
+                    ExPolygons joined = union_ex(slices_a, slices_b);
+                    if (min_width > 0)
+                        joined = offset_ex(joined, -float(min_width));
+                    ExPolygons zone_world = intersection_ex(offset_ex(union_ex(zone_cores), float(protection + min_width)), joined);
+                    if (! zone_world.empty()) {
+                        ExPolygons zone_a = zone_world;
+                        ExPolygons zone_b = zone_world;
+                        translate(zone_a, Point(-body_a.shift.x(), -body_a.shift.y()));
+                        translate(zone_b, Point(-body_b.shift.x(), -body_b.shift.y()));
+                        add_contact_zone(layer_a, std::make_shared<const ExPolygons>(std::move(zone_a)));
+                        add_contact_zone(layer_b, std::make_shared<const ExPolygons>(std::move(zone_b)));
+                    }
+                }
+                previous_cores = union_ex(layer_tongues_world);
+
                 if (! layer_tongues_world.empty()) {
                     first_layer_index = std::min(first_layer_index, std::min(layer_pair.first, layer_pair.second));
                     last_layer_index  = std::max(last_layer_index,  std::max(layer_pair.first, layer_pair.second));
@@ -922,7 +1003,9 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             if (layer->layer_interlocking.has_geometry()) {
                 layer->apply_layer_interlocking_overlay();
                 ++layer_count;
-            }
+            } else if (layer->layer_interlocking.has_coverage())
+                // A layer of a contact run without a tongue of its own carries the contact zone.
+                layer->cache_interlocking_coverage();
         }
     }
 

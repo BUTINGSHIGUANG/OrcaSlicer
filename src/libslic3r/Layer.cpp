@@ -214,42 +214,43 @@ ExPolygons Layer::pristine_lslices() const
     return pristine_layer_slices(*this);
 }
 
+// Read only. The value is filled by cache_interlocking_coverage(), because this function is called
+// for neighbouring layers from several threads at once (surface typing, wall generation).
 const ExPolygons& Layer::lslices_with_corridor() const
 {
-    if (! m_lslices_with_corridor_valid) {
-        if (this->layer_interlocking.corridor.empty())
-            m_lslices_with_corridor = this->lslices;
-        else
-            m_lslices_with_corridor = union_ex(this->lslices, this->layer_interlocking.corridor);
-        m_lslices_with_corridor_valid = true;
-    }
-    return m_lslices_with_corridor;
+    return m_lslices_with_corridor_valid ? m_lslices_with_corridor : this->lslices;
+}
+
+void Layer::cache_interlocking_coverage()
+{
+    m_lslices_with_corridor.clear();
+    m_lslices_with_corridor_valid = false;
+    const LayerInterlockingDelta &delta = this->layer_interlocking;
+    if (! delta.has_coverage())
+        return;
+    m_lslices_with_corridor = delta.corridor.empty() ? this->lslices : union_ex(this->lslices, delta.corridor);
+    if (delta.contact_zone)
+        m_lslices_with_corridor = union_ex(m_lslices_with_corridor, *delta.contact_zone);
+    m_lslices_with_corridor_valid = true;
 }
 
 void Layer::invalidate_interlocking_cache()
 {
     m_lslices_with_corridor.clear();
     m_lslices_with_corridor_valid = false;
-    for (LayerRegion *layerm : m_regions)
-        layerm->invalidate_interlocking_cache();
 }
 
-const ExPolygons& LayerRegion::slices_with_corridor() const
+ExPolygons LayerRegion::slices_with_corridor() const
 {
-    if (! m_slices_with_corridor_valid) {
-        if (m_layer->layer_interlocking.corridor.empty())
-            m_slices_with_corridor = to_expolygons(this->slices.surfaces);
-        else
-            m_slices_with_corridor = union_ex(to_expolygons(this->slices.surfaces), m_layer->layer_interlocking.corridor);
-        m_slices_with_corridor_valid = true;
-    }
-    return m_slices_with_corridor;
-}
-
-void LayerRegion::invalidate_interlocking_cache()
-{
-    m_slices_with_corridor.clear();
-    m_slices_with_corridor_valid = false;
+    ExPolygons out = to_expolygons(this->slices.surfaces);
+    const LayerInterlockingDelta &delta = m_layer->layer_interlocking;
+    if (! delta.has_coverage())
+        return out;
+    if (! delta.corridor.empty())
+        out = union_ex(out, delta.corridor);
+    if (delta.contact_zone)
+        out = union_ex(out, *delta.contact_zone);
+    return out;
 }
 
 // Replace lslices by the given islands, chained by the shortest travel distance like make_slices().
@@ -335,7 +336,7 @@ void Layer::show_layer_interlocking_in_slices()
         interlocked_region_slices(*this, region_index, *m_regions[region_index], region_slices);
         m_regions[region_index]->slices.set(std::move(region_slices), stInternal);
     }
-    this->invalidate_interlocking_cache();
+    this->cache_interlocking_coverage();
 }
 
 void Layer::reset_layer_interlocking_overlay()

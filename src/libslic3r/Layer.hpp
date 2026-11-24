@@ -6,6 +6,7 @@
 #include "Flow.hpp"
 #include "SurfaceCollection.hpp"
 #include "ExtrusionEntityCollection.hpp"
+#include <memory>
 #include "BoundingBox.hpp"
 namespace Slic3r {
 
@@ -100,9 +101,9 @@ public:
     //BBS
     void    simplify_infill_extrusion_entity() { simplify_entity_collection(&fills); }
     void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
-    // Region slices extended by the interlocking corridor of this layer (cached).
-    const ExPolygons& slices_with_corridor() const;
-    void    invalidate_interlocking_cache();
+    // Region slices extended by the interlocking material of the neighbouring body. Computed on
+    // request: the layers are processed by several threads, so nothing may be cached here lazily.
+    ExPolygons slices_with_corridor() const;
 private:
     void    simplify_entity_collection(ExtrusionEntityCollection* entity_collection);
     void    simplify_path(ExtrusionPath* path);
@@ -119,9 +120,6 @@ protected:
 private:
     Layer             *m_layer;
     const PrintRegion *m_region;
-
-    mutable ExPolygons m_slices_with_corridor;
-    mutable bool       m_slices_with_corridor_valid { false };
 };
 
 // Contact-face interlocking overlay shared by the layers of one plate.
@@ -179,11 +177,20 @@ struct LayerInterlockingDelta
     // must not be classified as a top / bottom / bridge surface of this object. The mask is also
     // used by the perimeter generator as extra upper / lower coverage.
     ExPolygons            corridor;
+    // The tongues of this layer and of the previous one, grown by a wall thickness and kept inside
+    // the joined silhouette (object coordinates). The two directions of the alternation lie on
+    // opposite sides of the seam, so together they are the volume the neighbouring body owns on the
+    // adjoining layers. There the joined body has infill, so the zone backs the infill of this
+    // object like its own infill does. Parts of one object see each other's infill anyway; separate
+    // objects on the plate only through this.
+    std::shared_ptr<const ExPolygons> contact_zone;
 
-    bool empty() const { return additions.empty() && removals.empty() && corridor.empty(); }
+    bool empty() const { return additions.empty() && removals.empty() && corridor.empty() && ! contact_zone; }
     // True when this layer really changes its slices (a corridor alone does not change geometry).
     bool has_geometry() const { return ! additions.empty() || ! removals.empty(); }
-    void clear_overlay() { additions.clear(); removals.clear(); corridor.clear(); }
+    // True when the interlocking overlay carries material of the neighbouring body on this layer.
+    bool has_coverage() const { return ! corridor.empty() || bool(contact_zone); }
+    void clear_overlay() { additions.clear(); removals.clear(); corridor.clear(); contact_zone.reset(); }
 };
 
 class Layer
@@ -232,9 +239,13 @@ public:
     // Islands as they were sliced, without the interlocking overlay. Untouched layers use these
     // slices of their neighbours so the top / bottom shells keep their original surface typing.
     ExPolygons              pristine_lslices() const;
-    // lslices extended by the interlocking corridor (material provided by the neighbouring body).
-    // Cached: surface typing and wall generation ask for it on every layer of a contact.
+    // lslices extended by the interlocking material of the neighbouring body (corridor and contact
+    // zone). It is filled by cache_interlocking_coverage() on the thread that applies the overlay:
+    // surface typing and wall generation read it from several threads, so it is never written there.
+    // Without a cached value the plain lslices are returned.
     const ExPolygons&       lslices_with_corridor() const;
+    // Recompute the value above from lslices and the overlay; call whenever either of them changes.
+    void                    cache_interlocking_coverage();
     // Hide / re-apply the overlay in lslices only. The support generator must not see the tongues:
     // a tongue is supported by the neighbouring object, so it is not an overhang of its own object.
     void                    hide_layer_interlocking_from_slices();
@@ -356,9 +367,9 @@ private:
     PrintObject        *m_object;
     LayerRegionPtrs     m_regions;
 
-    // Derived from lslices + layer_interlocking.corridor (see lslices_with_corridor()).
-    mutable ExPolygons  m_lslices_with_corridor;
-    mutable bool        m_lslices_with_corridor_valid { false };
+    // Derived from lslices + the interlocking overlay (see lslices_with_corridor()).
+    ExPolygons          m_lslices_with_corridor;
+    bool                m_lslices_with_corridor_valid { false };
 };
 
 enum SupportInnerType {
