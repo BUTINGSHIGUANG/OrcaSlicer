@@ -136,9 +136,14 @@ static void interlocked_region_slices(const Layer &layer, size_t region_index, c
             added = true;
         }
     // The tongue overlaps the pristine slices; merge them, otherwise the perimeter generator would
-    // see two overlapping islands and build a second wall inside the object.
-    if (added)
-        out = union_ex(out);
+    // see two overlapping islands and build a second wall inside the object. A plain union is not enough
+    // where the two bodies only touch or leave a hairline gap: the tongue meets its owner along a line
+    // and stays separated by a slit a fraction of a micron wide, which cuts it off from the owner's
+    // walls. Growing and shrinking by the root tolerance closes the slit and yields one clean island.
+    if (added) {
+        const float tolerance = float(scale_(INTERLOCKING_ROOT_TOLERANCE));
+        out = offset_ex(offset_ex(out, tolerance), -tolerance);
+    }
 
     ExPolygons removed;
     for (const LayerInterlockingDelta::Removal &removal : layer.layer_interlocking.removals)

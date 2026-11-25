@@ -462,8 +462,9 @@ bool make_tongue(const ExPolygons &owner, const ExPolygons &receiver, const ExPo
         return false;
 
     // Keep only the pieces that are still rooted on the owner: a piece that the opening cut loose
-    // would be printed as an island floating in the gap.
-    const ExPolygons owner_near = offset_ex(owner, float(std::max<coord_t>(1, scale_(0.05))));
+    // would be printed as an island floating in the gap. The owner's slices are merged with the same
+    // tolerance, so a rooted piece really connects to the owner.
+    const ExPolygons owner_near = offset_ex(owner, float(std::max<coord_t>(1, scale_(INTERLOCKING_ROOT_TOLERANCE))));
     ExPolygons     attached;
     attached.reserve(core.size());
     for (ExPolygon &piece : core)

@@ -122,6 +122,10 @@ private:
     const PrintRegion *m_region;
 };
 
+// Distance in mm up to which a tongue counts as rooted on its owner's slice. make_tongue keeps such a tongue
+// and the owner's slices are merged with the same tolerance, so that the two really form one island.
+constexpr double INTERLOCKING_ROOT_TOLERANCE = 0.05;
+
 // Contact-face interlocking overlay shared by the layers of one plate.
 // The pristine slices stay untouched in LayerRegion::raw_slices; this overlay is applied on top of
 // them whenever the untyped slices are restored (before walls, and again before infill), so a
