@@ -13,6 +13,7 @@
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 
 #include "libnest2d/common.hpp"
 
@@ -523,6 +524,7 @@ void ArrangeJob::check_unprintable()
 
 void ArrangeJob::process(Ctl &ctl)
 {
+    ButingPerf::Span perf_span("toolbar", "ArrangeJob::process", "arrange_job");
     static const auto arrangestr = _u8L("Arranging");
     ctl.update_status(0, arrangestr);
     ctl.call_on_main_thread([this]{ prepare(); }).wait();;
@@ -594,6 +596,7 @@ void ArrangeJob::process(Ctl &ctl)
     ctl.update_status(100,
         ctl.was_canceled() ? _u8L("Arranging canceled.") :
         we_have_unpackable_items ? _u8L("Arranging is done but there are unpacked items. Reduce spacing and try again.") : _u8L("Arranging done."));
+    perf_span.set_result(ctl.was_canceled() ? "cancel" : (we_have_unpackable_items ? "partial" : "ok"));
 }
 
 ArrangeJob::ArrangeJob() : m_plater{wxGetApp().plater()} { }
@@ -609,6 +612,7 @@ static std::string concat_strings(const std::set<std::string> &strings,
 }
 
 void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
+    ButingPerf::Span perf_span("toolbar", "ArrangeJob::finalize", "arrange_finalize");
     try {
         if (eptr)
             std::rethrow_exception(eptr);
@@ -620,8 +624,10 @@ void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
         eptr = std::current_exception();
     }
 
-    if (canceled || eptr)
+    if (canceled || eptr) {
+        perf_span.set_result(canceled ? "cancel" : "error");
         return;
+    }
 
     // Unprintable items go to the last virtual bed
     int beds = 0;

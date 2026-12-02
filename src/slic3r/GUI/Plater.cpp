@@ -13,6 +13,7 @@
 #include "libslic3r/filament_mixer.h"
 #include "common_func/common_func.hpp"
 #include "slic3r/Utils/SnapLogClient.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -10262,6 +10263,7 @@ struct Plater::priv
 
     std::chrono::steady_clock::time_point m_slice_start_time;
     bool                                  m_slice_timing_active = false;
+    ButingPerf::Token                     m_buting_slice_flow;
 
     // Last filament rule mismatch flags (for CustomNotification debouncing).
     bool m_prev_filament_nozzle_rule_mismatch{ false };
@@ -12869,6 +12871,24 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
 
     this->schedule_background_process();
 
+    // buting_perf test hook: select the freshly loaded objects so toolbar and
+    // gizmo actions that need a selection can be exercised by the local probe.
+    if (const char* perf_select_mode = std::getenv("BUTING_PERF_SELECT")) {
+        const std::string mode(perf_select_mode);
+        wxTheApp->CallAfter([this, mode]() {
+            if (model.objects.empty())
+                return;
+            GLCanvas3D* canvas = view3D->get_canvas3d();
+            if (mode == "all") {
+                for (size_t i = 0; i < model.objects.size(); ++i)
+                    canvas->get_selection().add_object(static_cast<unsigned int>(i), i == 0);
+            } else {
+                canvas->get_selection().add_object(0, true);
+            }
+            canvas->post_event(SimpleEvent(EVT_GLCANVAS_OBJECT_SELECT));
+        });
+    }
+
     return obj_idxs;
 }
 
@@ -13351,6 +13371,7 @@ void Plater::find_new_position(const ModelInstancePtrs &instances)
 
 void Plater::priv::split_object()
 {
+    BUTING_PERF_SPAN("toolbar", "Plater::priv::split_object", "split_to_objects");
     int obj_idx = get_selected_object_idx();
     if (obj_idx == -1)
         return;
@@ -13362,7 +13383,10 @@ void Plater::priv::split_object()
 
     wxBusyCursor wait;
     ModelObjectPtrs new_objects;
-    current_model_object->split(&new_objects, wxGetApp().app_config->get_bool("keep_painting"));
+    {
+        BUTING_PERF_SPAN("toolbar_core", "ModelObject::split", "split_objects_core");
+        current_model_object->split(&new_objects, wxGetApp().app_config->get_bool("keep_painting"));
+    }
     if (new_objects.size() == 1)
         // #ysFIXME use notification
         Slic3r::GUI::warning_catcher(q, _L("The selected object couldn't be split."));
@@ -13394,6 +13418,7 @@ void Plater::priv::split_object()
 
 void Plater::priv::split_volume()
 {
+    BUTING_PERF_SPAN("toolbar", "Plater::priv::split_volume", "split_to_parts");
     wxGetApp().obj_list()->split();
 }
 
@@ -15330,8 +15355,12 @@ void Plater::priv::on_export_finished(wxCommandEvent& evt)
 
 void Plater::priv::on_slicing_began()
 {
-    if(!m_slice_timing_active)
+    if (!m_slice_timing_active) {
         m_slice_start_time    = std::chrono::steady_clock::now();
+        const std::string op  = ButingPerf::new_op("slice");
+        const std::string det = std::string("slice_all=") + (m_slice_all ? "1" : "0");
+        m_buting_slice_flow   = ButingPerf::begin("slice", "Plater::priv::on_slicing_began", "slice_ui_flow", op.c_str(), det.c_str());
+    }
     m_slice_timing_active = true;
     clear_warnings();
     notification_manager->close_notification_of_type(NotificationType::SignDetected);
@@ -15667,6 +15696,11 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
         if (!has_error && !evt.cancelled() && evt.success()) {
             SNAP_LOG_BATCH(Info, "slice completed", {"eventName","slice_completed"});
         }
+        if (m_buting_slice_flow) {
+            const char* result = has_error ? "error" : (evt.cancelled() ? "cancel" : (evt.success() ? "ok" : "unknown"));
+            const std::string det = std::string("slice_all=") + (m_slice_all ? "1" : "0") + ",plate=" + std::to_string(m_cur_slice_plate);
+            ButingPerf::end(m_buting_slice_flow, result, det.c_str());
+        }
         m_slice_all = false;
         m_is_slicing = false;
         // Refresh the button right after m_is_slicing clears: in the cancelled branch
@@ -15723,6 +15757,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
 void Plater::priv::on_action_add(SimpleEvent&)
 {
     if (q != nullptr) {
+        BUTING_PERF_SPAN("toolbar", "Plater::priv::on_action_add", "add_model");
         //q->add_model();
         //BBS open file in toolbar add
         q->add_model();
@@ -15733,6 +15768,7 @@ void Plater::priv::on_action_add(SimpleEvent&)
 void Plater::priv::on_action_add_plate(SimpleEvent&)
 {
     if (q != nullptr) {
+        BUTING_PERF_SPAN("toolbar", "Plater::priv::on_action_add_plate", "add_plate");
         take_snapshot("add partplate");
         this->partplate_list.create_plate();
         int new_plate = this->partplate_list.get_plate_count() - 1;
@@ -15768,6 +15804,7 @@ void Plater::priv::on_action_open_project(SimpleEvent&)
 void Plater::priv::on_action_slice_plate(SimpleEvent&)
 {
     if (q != nullptr) {
+        BUTING_PERF_SPAN_D("slice", "Plater::priv::on_action_slice_plate", "ui_action", nullptr, "slice_plate");
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice plate event\n" ;
         //BBS update extruder params and speed table before slicing
         const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
@@ -15798,6 +15835,7 @@ void Plater::priv::on_action_slice_plate(SimpleEvent&)
 void Plater::priv::on_action_slice_all(SimpleEvent&)
 {
     if (q != nullptr) {
+        BUTING_PERF_SPAN_D("slice", "Plater::priv::on_action_slice_all", "ui_action", nullptr, "slice_all");
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice project event\n" ;
         //BBS update extruder params and speed table before slicing
         const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
@@ -15863,6 +15901,7 @@ void Plater::priv::on_action_publish(wxCommandEvent &event)
 
 void Plater::priv::on_action_print_plate(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_print_plate", "print_plate");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received print plate event\n" ;
     }
@@ -15883,6 +15922,7 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
 
 void Plater::priv::on_action_send_to_multi_machine(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_send_to_multi_machine", "print_multi_machine");
     if (!m_send_multi_dlg)
         m_send_multi_dlg = new SendMultiMachinePage(q);
     m_send_multi_dlg->prepare(partplate_list.get_curr_plate_index());
@@ -15891,6 +15931,7 @@ void Plater::priv::on_action_send_to_multi_machine(SimpleEvent&)
 
 void Plater::priv::on_action_print_plate_from_sdcard(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_print_plate_from_sdcard", "print_from_sdcard");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received print plate event\n";
     }
@@ -15988,6 +16029,7 @@ void Plater::priv::on_action_select_sliced_plate(wxCommandEvent &evt)
 
 void Plater::priv::on_action_print_all(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_print_all", "print_all");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received print all event\n" ;
     }
@@ -16008,6 +16050,7 @@ void Plater::priv::on_action_print_all(SimpleEvent&)
 
 void Plater::priv::on_action_export_gcode(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_export_gcode", "export_gcode_action");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export gcode event\n" ;
         q->export_gcode(false);
@@ -16016,6 +16059,7 @@ void Plater::priv::on_action_export_gcode(SimpleEvent&)
 
 void Plater::priv::on_action_send_gcode(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_send_gcode", "send_gcode");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export gcode event\n" ;
         q->send_gcode_legacy();
@@ -16024,6 +16068,7 @@ void Plater::priv::on_action_send_gcode(SimpleEvent&)
 
 void Plater::priv::on_action_export_sliced_file(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_export_sliced_file", "export_sliced_file");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export sliced file event\n" ;
         q->export_gcode_3mf();
@@ -16032,6 +16077,7 @@ void Plater::priv::on_action_export_sliced_file(SimpleEvent&)
 
 void Plater::priv::on_action_export_all_sliced_file(SimpleEvent &)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_export_all_sliced_file", "export_all_sliced_file");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export all sliced file event\n";
         q->export_gcode_3mf(true);
@@ -16040,6 +16086,7 @@ void Plater::priv::on_action_export_all_sliced_file(SimpleEvent &)
 
 void Plater::priv::on_action_export_to_sdcard(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_export_to_sdcard", "send_to_printer");
 	if (q != nullptr) {
 		BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export sliced file event\n";
 		q->send_to_printer();
@@ -16048,6 +16095,7 @@ void Plater::priv::on_action_export_to_sdcard(SimpleEvent&)
 
 void Plater::priv::on_action_export_to_sdcard_all(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("topbar", "Plater::priv::on_action_export_to_sdcard_all", "send_to_printer_all");
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received export sliced file event\n";
         q->send_to_printer(true);
@@ -16318,6 +16366,7 @@ void Plater::priv::show_right_click_menu(Vec2d mouse_position, wxMenu *menu)
 
 void Plater::priv::on_right_click(RBtnEvent& evt)
 {
+    ButingPerf::Span menu_build_span("menu", "Plater::priv::on_right_click", "menu_build");
     int obj_idx = get_selected_object_idx();
 
     wxMenu* menu = nullptr;
@@ -16339,7 +16388,9 @@ void Plater::priv::on_right_click(RBtnEvent& evt)
     }
     else {
         // If in 3DScene is(are) selected volume(s), but right button was clicked on empty space
-        if (evt.data.second)
+        // buting_perf: allow the local probe to force the object menu even when
+        // the headless OpenGL picking did not report a hovered volume.
+        if (evt.data.second && std::getenv("BUTING_PERF_FORCE_OBJECT_MENU") == nullptr)
             return;
 
         // Each context menu respects to the selected item in ObjectList,
@@ -16376,6 +16427,7 @@ void Plater::priv::on_right_click(RBtnEvent& evt)
     }
 
     if (q != nullptr && menu) {
+        menu_build_span.finish("ok");
         show_right_click_menu(evt.data.first, menu);
     }
 }
@@ -16638,6 +16690,7 @@ void Plater::priv::init_notification_manager()
 
 void Plater::orient()
 {
+    BUTING_PERF_SPAN("toolbar", "Plater::orient", "orient_dispatch");
     auto &w = get_ui_job_worker();
     if (w.is_idle()) {
         p->take_snapshot(_u8L("Orient"));
@@ -17150,6 +17203,7 @@ bool Plater::priv::can_layers_editing() const
 
 void Plater::priv::on_action_layersediting(SimpleEvent&)
 {
+    BUTING_PERF_SPAN("toolbar", "Plater::priv::on_action_layersediting", "variable_layer_height");
     const bool enabling = !view3D->is_layers_editing_enabled();
     view3D->enable_layers_editing(enabling);
     notification_manager->set_move_from_overlay(view3D->is_layers_editing_enabled());
@@ -20537,7 +20591,10 @@ void Plater::convert_unit(ConversionType conv_type)
     std::reverse(obj_idxs.begin(), obj_idxs.end());
     for (int obj_idx : obj_idxs) {
         ModelObject *object = p->model.objects[obj_idx];
-        object->convert_units(objects, conv_type, volume_idxs);
+        {
+            BUTING_PERF_SPAN("menu_core", "ModelObject::convert_units", "convert_units_core");
+            object->convert_units(objects, conv_type, volume_idxs);
+        }
         remove(obj_idx);
     }
     std::reverse(objects.begin(), objects.end());
@@ -23696,6 +23753,7 @@ GLCanvas3D* Plater::get_current_canvas3D(bool exclude_preview)
 
 void Plater::arrange()
 {
+    BUTING_PERF_SPAN("toolbar", "Plater::arrange", "arrange_dispatch");
     auto &w = get_ui_job_worker();
     if (w.is_idle()) {
         p->take_snapshot(_u8L("Arrange"));

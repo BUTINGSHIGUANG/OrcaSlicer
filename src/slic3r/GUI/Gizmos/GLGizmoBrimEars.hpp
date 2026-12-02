@@ -81,6 +81,15 @@ public:
     bool gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down);
     void delete_selected_points();
     void update_model_object();
+    // Local buting_perf self-test hook: runs the same auto-generation path as the
+    // gizmo's UI button, after the caller opened the gizmo (first-layer polygons)
+    // and called set_brim_data().
+    void buting_auto_generate_for_test() { auto_generate(); }
+    void buting_add_point_for_test(const Vec3f& pos, float head_radius)
+    {
+        add_point_to_cache(pos, head_radius, false, Vec3f(0.0f, 0.0f, 1.0f));
+        find_single();
+    }
     //ClippingPlane get_sla_clipping_plane() const;
 
     bool is_selection_rectangle_dragging() const { return m_selection_rectangle.is_dragging(); }

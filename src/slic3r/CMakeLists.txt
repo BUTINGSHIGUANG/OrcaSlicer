@@ -217,6 +217,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/GLToolbar.hpp
     GUI/GUI_App.cpp
     GUI/GUI_App.hpp
+    GUI/ButingPerfSelfTest.cpp
+    GUI/ButingPerfSelfTest.hpp
     GUI/GUI_AuxiliaryList.cpp
     GUI/GUI_AuxiliaryList.hpp
     GUI/GUI_Colors.cpp
@@ -651,6 +653,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/NetworkAgent.hpp
     Utils/SnapLogClient.cpp
     Utils/SnapLogClient.hpp
+    Utils/ButingPerf.cpp
+    Utils/ButingPerf.hpp
     Utils/Obico.cpp
     Utils/Obico.hpp
     Utils/OctoPrint.cpp

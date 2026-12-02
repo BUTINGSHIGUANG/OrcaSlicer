@@ -10,6 +10,7 @@
 #include "MainFrame.hpp"
 #include "WebViewDialog.hpp"
 #include "PartPlate.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 
 #include <boost/log/trivial.hpp>
 
@@ -332,6 +333,7 @@ BBLTopbar::~BBLTopbar()
 
 void BBLTopbar::OnOpenProject(wxAuiToolBarEvent& event)
 {
+    BUTING_PERF_SPAN("topbar", "BBLTopbar::OnOpenProject", "top_toolbar");
     MainFrame* main_frame = dynamic_cast<MainFrame*>(m_frame);
     Plater* plater = main_frame->plater();
     plater->load_project();
@@ -345,6 +347,7 @@ void BBLTopbar::show_publish_button(bool show)
 
 void BBLTopbar::OnSaveProject(wxAuiToolBarEvent& event)
 {
+    BUTING_PERF_SPAN("topbar", "BBLTopbar::OnSaveProject", "top_toolbar");
     MainFrame* main_frame = dynamic_cast<MainFrame*>(m_frame);
     Plater* plater = main_frame->plater();
     plater->save_project();
@@ -352,6 +355,7 @@ void BBLTopbar::OnSaveProject(wxAuiToolBarEvent& event)
 
 void BBLTopbar::OnUndo(wxAuiToolBarEvent& event)
 {
+    BUTING_PERF_SPAN("topbar", "BBLTopbar::OnUndo", "top_toolbar");
     MainFrame* main_frame = dynamic_cast<MainFrame*>(m_frame);
     Plater* plater = main_frame->plater();
     plater->undo();
@@ -359,6 +363,7 @@ void BBLTopbar::OnUndo(wxAuiToolBarEvent& event)
 
 void BBLTopbar::OnRedo(wxAuiToolBarEvent& event)
 {
+    BUTING_PERF_SPAN("topbar", "BBLTopbar::OnRedo", "top_toolbar");
     MainFrame* main_frame = dynamic_cast<MainFrame*>(m_frame);
     Plater* plater = main_frame->plater();
     plater->redo();
@@ -401,6 +406,7 @@ void BBLTopbar::OnModelStoreClicked(wxAuiToolBarEvent& event)
 
 void BBLTopbar::OnPublishClicked(wxAuiToolBarEvent& event)
 {
+    BUTING_PERF_SPAN("topbar", "BBLTopbar::OnPublishClicked", "top_toolbar");
     if (!wxGetApp().getAgent()) {
         BOOST_LOG_TRIVIAL(info) << "publish: no agent";
         return;
@@ -569,8 +575,10 @@ void BBLTopbar::OnFileToolItem(wxAuiToolBarEvent& evt)
     wxAuiToolBar* tb = static_cast<wxAuiToolBar*>(evt.GetEventObject());
 
     tb->SetToolSticky(evt.GetId(), true);
+    ButingPerf::Span perf_span("topbar", "BBLTopbar::OnFileToolItem", "top_toolbar_click");
 
     if (!m_skip_popup_file_menu) {
+        perf_span.finish("ok");
         GetParent()->PopupMenu(m_file_menu, wxPoint(FromDIP(1), this->GetSize().GetHeight() - 2));
     }
     else {
@@ -586,8 +594,10 @@ void BBLTopbar::OnDropdownToolItem(wxAuiToolBarEvent& evt)
     wxAuiToolBar* tb = static_cast<wxAuiToolBar*>(evt.GetEventObject());
 
     tb->SetToolSticky(evt.GetId(), true);
+    ButingPerf::Span perf_span("topbar", "BBLTopbar::OnDropdownToolItem", "top_toolbar_click");
 
     if (!m_skip_popup_dropdown_menu) {
+        perf_span.finish("ok");
         GetParent()->PopupMenu(&m_top_menu, wxPoint(FromDIP(1), this->GetSize().GetHeight() - 2));
     }
     else {
@@ -603,8 +613,10 @@ void BBLTopbar::OnCalibToolItem(wxAuiToolBarEvent &evt)
     wxAuiToolBar *tb = static_cast<wxAuiToolBar *>(evt.GetEventObject());
 
     tb->SetToolSticky(evt.GetId(), true);
+    ButingPerf::Span perf_span("topbar", "BBLTopbar::OnCalibToolItem", "top_toolbar_click");
 
     if (!m_skip_popup_calib_menu) {
+        perf_span.finish("ok");
         auto rec = this->GetToolRect(ID_CALIB);
         GetParent()->PopupMenu(&m_calib_menu, wxPoint(rec.GetLeft(), this->GetSize().GetHeight() - 2));
     } else {

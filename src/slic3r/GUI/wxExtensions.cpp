@@ -14,6 +14,7 @@
 #include "I18N.hpp"
 #include "GUI_Utils.hpp"
 #include "Plater.hpp"
+#include "../Utils/ButingPerf.hpp"
 #include "../Utils/MacDarkMode.hpp"
 #include "BitmapComboBox.hpp"
 #include "Widgets/StaticBox.hpp"
@@ -80,12 +81,20 @@ wxMenuItem* append_menu_item(wxMenu* menu, int id, const wxString& string, const
     else
         menu->Insert(insert_pos, item);
 
+    // Wrap the menu action so every clicked item produces a buting_perf BEGIN/END
+    // pair.  The label is kept only in the local perf log, never uploaded.
+    const std::string perf_label = string.BeforeFirst('	').utf8_string();
+    auto perf_cb = [cb, perf_label](wxCommandEvent& event) {
+        BUTING_PERF_SPAN_D("menu", "MenuFactory::append_menu_item", "menu_action", nullptr, perf_label.c_str());
+        cb(event);
+    };
+
 #ifdef __WXMSW__
     if (event_handler != nullptr && event_handler != menu)
-        event_handler->Bind(wxEVT_MENU, cb, id);
+        event_handler->Bind(wxEVT_MENU, perf_cb, id);
     else
 #endif // __WXMSW__
-        menu->Bind(wxEVT_MENU, cb, id);
+        menu->Bind(wxEVT_MENU, perf_cb, id);
 
     if (parent) {
         parent->Bind(wxEVT_UPDATE_UI, [cb_condition, item, parent](wxUpdateUIEvent& evt) {
@@ -145,12 +154,18 @@ wxMenuItem* append_menu_radio_item(wxMenu* menu, int id, const wxString& string,
 
     wxMenuItem* item = menu->AppendRadioItem(id, string, description);
 
+    const std::string perf_label = string.BeforeFirst('	').utf8_string();
+    auto perf_cb = [cb, perf_label](wxCommandEvent& event) {
+        BUTING_PERF_SPAN_D("menu", "MenuFactory::append_menu_radio_item", "menu_action", nullptr, perf_label.c_str());
+        cb(event);
+    };
+
 #ifdef __WXMSW__
     if (event_handler != nullptr && event_handler != menu)
-        event_handler->Bind(wxEVT_MENU, cb, id);
+        event_handler->Bind(wxEVT_MENU, perf_cb, id);
     else
 #endif // __WXMSW__
-        menu->Bind(wxEVT_MENU, cb, id);
+        menu->Bind(wxEVT_MENU, perf_cb, id);
 
     return item;
 }
@@ -164,12 +179,18 @@ wxMenuItem* append_menu_check_item(wxMenu* menu, int id, const wxString& string,
 
     wxMenuItem* item = menu->AppendCheckItem(id, string, description);
 
+    const std::string perf_label = string.BeforeFirst('	').utf8_string();
+    auto perf_cb = [cb, perf_label](wxCommandEvent& event) {
+        BUTING_PERF_SPAN_D("menu", "MenuFactory::append_menu_check_item", "menu_action", nullptr, perf_label.c_str());
+        cb(event);
+    };
+
 #ifdef __WXMSW__
     if (event_handler != nullptr && event_handler != menu)
-        event_handler->Bind(wxEVT_MENU, cb, id);
+        event_handler->Bind(wxEVT_MENU, perf_cb, id);
     else
 #endif // __WXMSW__
-        menu->Bind(wxEVT_MENU, cb, id);
+        menu->Bind(wxEVT_MENU, perf_cb, id);
 
     if (parent)
         parent->Bind(wxEVT_UPDATE_UI, [enable_condition, check_condition](wxUpdateUIEvent& evt)

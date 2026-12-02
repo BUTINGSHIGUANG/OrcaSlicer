@@ -7,6 +7,7 @@
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
@@ -445,6 +446,7 @@ void GLGizmoMeshBoolean::on_save(cereal::BinaryOutputArchive &ar) const
 
 void GLGizmoMeshBoolean::generate_new_volume(const bool delete_input, TriangleMesh& mesh_result,
                                              const std::vector<std::pair<std::optional<TriangleSelector::SavedPainting>, Transform3d>>& saved_paintings) {
+    BUTING_PERF_SPAN("gizmo", "GLGizmoMeshBoolean::generate_new_volume", "mesh_boolean_apply");
 
     wxGetApp().plater()->take_snapshot("Mesh Boolean");
 

@@ -5,6 +5,7 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/OpenGLManager.hpp"
 #include "libslic3r/AppConfig.hpp"
@@ -548,6 +549,7 @@ static bool meshes_identical(const TriangleMesh& a, const indexed_triangle_set& 
 }
 
 void GLGizmoSimplify::apply_simplify() {
+    BUTING_PERF_SPAN("gizmo", "GLGizmoSimplify::apply_simplify", "simplify_apply");
 
     const Selection& selection = m_parent.get_selection();
     int object_idx = selection.get_object_idx();

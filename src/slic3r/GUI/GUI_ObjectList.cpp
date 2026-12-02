@@ -34,6 +34,7 @@
 #include <wx/headerctrl.h>
 
 #include "slic3r/Utils/FixModelByWin10.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
@@ -1585,6 +1586,7 @@ void ObjectList::list_manipulation(const wxPoint& mouse_pos, bool evt_context_me
 
 void ObjectList::show_context_menu(const bool evt_context_menu)
 {
+    ButingPerf::Span menu_build_span("menu", "ObjectList::show_context_menu", "menu_build");
     // BBS Disable menu popup if current canvas is Preview
     if (wxGetApp().plater()->get_current_canvas3D()->get_canvas_type() == GLCanvas3D::ECanvasType::CanvasPreview)
         return;
@@ -1634,8 +1636,10 @@ void ObjectList::show_context_menu(const bool evt_context_menu)
             menu = plater->default_menu();
     }
 
-    if (menu)
+    if (menu) {
+        menu_build_span.finish("ok");
         plater->PopupMenu(menu);
+    }
 }
 
 void ObjectList::extruder_editing()
@@ -2437,7 +2441,11 @@ void ObjectList::load_generic_subobject(const std::string& type_name, const Mode
     TriangleMesh mesh = create_mesh(type_name, instance_bb);
 
 	// Mesh will be centered when loading.
-    ModelVolume *new_volume = model_object.add_volume(std::move(mesh), type);
+    ModelVolume *new_volume = nullptr;
+    {
+        BUTING_PERF_SPAN("menu_core", "ModelObject::add_volume", "add_volume_core");
+        new_volume = model_object.add_volume(std::move(mesh), type);
+    }
 
     // First (any) GLVolume of the selected instance. They all share the same instance matrix.
     const GLVolume* v = selection.get_first_volume();
@@ -2844,6 +2852,7 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
 
 void ObjectList::split()
 {
+    BUTING_PERF_SPAN("toolbar", "ObjectList::split", "split_to_parts");
     const auto item = GetSelection();
     const int obj_idx = get_selected_obj_idx();
     if (!item || obj_idx < 0)
@@ -2862,7 +2871,10 @@ void ObjectList::split()
 
     take_snapshot("Split to parts");
 
-    volume->split(filament_cnt, wxGetApp().app_config->get_bool("keep_painting"));
+    {
+        BUTING_PERF_SPAN("toolbar_core", "ModelVolume::split", "split_parts_core");
+        volume->split(filament_cnt, wxGetApp().app_config->get_bool("keep_painting"));
+    }
 
     wxBusyCursor wait;
 
@@ -3214,6 +3226,7 @@ void ObjectList::layers_editing()
 // BBS: merge parts of a single object into one volume, similar to export_stl, but no need to export and then import
 void ObjectList::boolean()
 {
+    BUTING_PERF_SPAN("menu", "ObjectList::boolean", "mesh_boolean");
     std::vector<int> obj_idxs, vol_idxs;
     get_selection_indexes(obj_idxs, vol_idxs);
     if (obj_idxs.empty() && vol_idxs.empty())
@@ -5665,6 +5678,7 @@ void ObjectList::rename_item()
 
 void ObjectList::fix_through_netfabb()
 {
+    BUTING_PERF_SPAN("menu", "ObjectList::fix_through_netfabb", "fix_model");
     // Do not fix anything when a gizmo is open. There might be issues with updates
     // and what is worse, the snapshot time would refer to the internal stack.
     if (!wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::Undefined))
@@ -5804,6 +5818,7 @@ void ObjectList::fix_through_netfabb()
 
 void ObjectList::simplify()
 {
+    BUTING_PERF_SPAN("menu", "ObjectList::simplify", "open_simplify");
     auto plater = wxGetApp().plater();
     GLGizmosManager& gizmos_mgr = plater->get_view3D_canvas3D()->get_gizmos_manager();
 
@@ -5821,6 +5836,7 @@ void ObjectList::simplify()
 
 void GUI::ObjectList::smooth_mesh()
 {
+    BUTING_PERF_SPAN("menu", "ObjectList::smooth_mesh", "global_subdivision");
     auto plater = wxGetApp().plater();
     if (!plater) {
         return;
@@ -5952,7 +5968,12 @@ void GUI::ObjectList::smooth_mesh()
         for (const SmoothJob &job : *inputs) {
             bool ok = false;
             std::vector<std::pair<int, int>> origins;
-            TriangleMesh smoothed = TriangleMeshDeal::smooth_triangle_mesh(job.input, ok, &origins);
+            TriangleMesh smoothed;
+            {
+                BUTING_PERF_SPAN_D("toolbar_core", "TriangleMeshDeal::smooth_triangle_mesh", "global_subdivision_core",
+                                   nullptr, job.volume != nullptr ? job.volume->name.c_str() : "?");
+                smoothed = TriangleMeshDeal::smooth_triangle_mesh(job.input, ok, &origins);
+            }
             results->push_back({job.object_id, job.volume, job.origin, ok ? std::make_optional(std::move(smoothed)) : std::nullopt,
                                 ok ? std::move(origins) : std::vector<std::pair<int, int>>{}});
         }
@@ -6077,6 +6098,7 @@ void GUI::ObjectList::smooth_mesh()
 
 void ObjectList::smooth_mesh_local()
 {
+    BUTING_PERF_SPAN("menu", "ObjectList::smooth_mesh_local", "local_subdivision");
     auto plater = wxGetApp().plater();
     GLGizmosManager& gizmos_mgr = plater->get_view3D_canvas3D()->get_gizmos_manager();
 

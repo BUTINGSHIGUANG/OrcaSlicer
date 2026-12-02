@@ -7,6 +7,7 @@
 #include "slic3r/GUI/GUI_ObjectList.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 
 #include "slic3r/GUI/Gizmos/GLGizmoMove.hpp"
@@ -388,6 +389,8 @@ void GLGizmosManager::reset_all_states()
 
 bool GLGizmosManager::open_gizmo(EType type)
 {
+    const std::string perf_detail = std::string("gizmo=") + std::to_string(static_cast<int>(type));
+    ButingPerf::Span  perf_span("toolbar", "GLGizmosManager::open_gizmo", "open_gizmo", nullptr, perf_detail.c_str());
     int idx = static_cast<int>(type);
 
     // re-open same type cause closing
@@ -401,8 +404,10 @@ bool GLGizmosManager::open_gizmo(EType type)
 #endif
         if (EType::MmSegmentation == type)
             sentryReportLog(SENTRY_LOG_TRACE, BP_COLOR_PAINTING, BP_COLOR_PAINTING);
+        perf_span.set_result("ok");
         return true;
     }
+    perf_span.set_result("failed");
     return false;
 }
 
@@ -709,6 +714,10 @@ bool GLGizmosManager::gizmos_toolbar_on_mouse(const wxMouseEvent &mouse_event) {
         // mouse is above toolbar
         if (mouse_event.LeftDown() || mouse_event.LeftDClick()) {
             mc.left = true;
+            const std::string perf_detail =
+                std::string("gizmo=") + std::to_string(static_cast<int>(gizmo)) + ",name=" + m_gizmos[gizmo]->get_name();
+            BUTING_PERF_SPAN_D("toolbar", "GLGizmosManager::gizmos_toolbar_on_mouse", "gizmo_toolbar_click", nullptr,
+                               perf_detail.c_str());
             if (gizmo == Emboss) {
                 GLGizmoBase *gizmo_emboss = m_gizmos[Emboss].get();
                 dynamic_cast<GLGizmoEmboss *>(gizmo_emboss)->on_shortcut_key();

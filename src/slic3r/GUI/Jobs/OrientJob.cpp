@@ -5,6 +5,7 @@
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "libslic3r/PresetBundle.hpp"
 
 
@@ -151,6 +152,7 @@ void OrientJob::prepare()
 
 void OrientJob::process(Ctl &ctl)
 {
+    ButingPerf::Span perf_span("toolbar", "OrientJob::process", "orient_job");
     static const auto arrangestr = _u8L("Orienting...");
 
     ctl.update_status(0, arrangestr);
@@ -192,12 +194,14 @@ void OrientJob::process(Ctl &ctl)
         ctl.was_canceled() ? _u8L("Orienting canceled.")
         : _u8L(ss.str().c_str()));
     wxGetApp().plater()->show_status_message(ctl.was_canceled() ? "Orienting canceled." : ss.str());
+    perf_span.set_result(ctl.was_canceled() ? "cancel" : "ok");
 }
 
 OrientJob::OrientJob() : m_plater{wxGetApp().plater()} {}
 
 void OrientJob::finalize(bool canceled, std::exception_ptr &eptr)
 {
+    ButingPerf::Span perf_span("toolbar", "OrientJob::finalize", "orient_finalize");
     try {
         if (eptr)
             std::rethrow_exception(eptr);
@@ -207,8 +211,10 @@ void OrientJob::finalize(bool canceled, std::exception_ptr &eptr)
     }
 
     // Ignore the arrange result if aborted.
-    if (canceled || eptr)
+    if (canceled || eptr) {
+        perf_span.set_result(canceled ? "cancel" : "error");
         return;
+    }
 
     for (OrientMesh& mesh : m_selected)
     {

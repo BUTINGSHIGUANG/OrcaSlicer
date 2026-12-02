@@ -9,6 +9,7 @@
 
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/GUI/Gizmos/GizmoObjectManipulation.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
@@ -3572,6 +3573,7 @@ void synchronize_model_after_cut(Model& model, const CutObjectBase& cut_id)
 
 void GLGizmoCut3D::perform_cut(const Selection& selection)
 {
+    BUTING_PERF_SPAN("gizmo", "GLGizmoCut3D::perform_cut", "cut_apply");
     if (!can_perform_cut())
         return;
     const int instance_idx = selection.get_instance_idx();

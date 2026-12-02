@@ -37,6 +37,7 @@
 
 #include "slic3r/GUI/Gizmos/GLGizmoPainterBase.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/Utils/CpuMemory.hpp"
 #include "slic3r/Utils/MacDarkMode.hpp"
 #ifdef __APPLE__
@@ -2868,6 +2869,7 @@ void GLCanvas3D::reset_layer_height_profile()
 
 void GLCanvas3D::adaptive_layer_height_profile(float quality_factor)
 {
+    BUTING_PERF_SPAN("toolbar_core", "LayersEditing::adaptive_layer_height_profile", "vhl_adaptive_core");
     wxGetApp().plater()->take_snapshot("Variable layer height - Adaptive");
     m_layers_editing.adaptive_layer_height_profile(*this, quality_factor);
     m_layers_editing.state = LayersEditing::Completed;
@@ -6219,6 +6221,7 @@ void GLCanvas3D::set_tooltip(const std::string& tooltip)
 
 void GLCanvas3D::do_move(const std::string& snapshot_type)
 {
+    BUTING_PERF_SPAN("gizmo", "GLCanvas3D::do_move", "transform_commit");
     if (m_model == nullptr)
         return;
 
@@ -6330,6 +6333,7 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
 
 void GLCanvas3D::do_rotate(const std::string& snapshot_type)
 {
+    BUTING_PERF_SPAN("gizmo", "GLCanvas3D::do_rotate", "transform_commit");
     if (m_model == nullptr)
         return;
 
@@ -6426,6 +6430,7 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
 
 void GLCanvas3D::do_scale(const std::string& snapshot_type)
 {
+    BUTING_PERF_SPAN("gizmo", "GLCanvas3D::do_scale", "transform_commit");
     if (m_model == nullptr)
         return;
 
@@ -6513,6 +6518,7 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
 
 void GLCanvas3D::do_center()
 {
+    BUTING_PERF_SPAN("gizmo_core", "GLCanvas3D::do_center", "center_commit");
     if (m_model == nullptr)
         return;
 
@@ -6524,6 +6530,7 @@ void GLCanvas3D::do_center()
 
 void GLCanvas3D::do_drop()
 {
+    BUTING_PERF_SPAN("gizmo_core", "GLCanvas3D::do_drop", "drop_commit");
     if (m_model == nullptr)
         return;
 
@@ -6545,6 +6552,7 @@ void GLCanvas3D::do_center_plate(const int plate_idx) {
 
 void GLCanvas3D::do_mirror(const std::string& snapshot_type)
 {
+    BUTING_PERF_SPAN("gizmo_core", "GLCanvas3D::do_mirror", "mirror_commit");
     if (m_model == nullptr)
         return;
 

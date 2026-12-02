@@ -41,6 +41,7 @@
 #include "I18N.hpp"
 #include "GLCanvas3D.hpp"
 #include "Plater.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "WebViewDialog.hpp"
 #include "../Utils/Process.hpp"
 #include "../Utils/GatewayService.hpp"
@@ -1812,6 +1813,9 @@ wxBoxSizer* MainFrame::create_side_tools()
 
     m_print_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
         {
+            const std::string perf_detail = std::string("label=") + m_print_btn->GetLabel().utf8_string() +
+                                            ",select=" + std::to_string(static_cast<int>(m_print_select));
+            BUTING_PERF_SPAN_D("topbar", "MainFrame::m_print_btn", "top_button", nullptr, perf_detail.c_str());
             //this->m_plater->select_view_3D("Preview");
             if (m_print_select == ePrintAll || m_print_select == ePrintPlate || m_print_select == ePrintMultiMachine)
             {
@@ -3428,6 +3432,8 @@ void MainFrame::start_slice()
 {
     if (!m_plater)
         return;
+    BUTING_PERF_SPAN_D("slice", "MainFrame::start_slice", "slice_button", nullptr,
+                       m_slice_select == eSliceAll ? "slice_all" : "slice_plate");
     m_plater->exit_gizmo();
     m_plater->update(true, true);
     if (m_slice_select == eSliceAll)
@@ -3691,6 +3697,20 @@ void MainFrame::jump_to_multipage()
 //BBS GUI refactor: remove unused layout new/dlg
 void MainFrame::select_tab(size_t tab/* = size_t(-1)*/)
 {
+    const char* perf_tab = "last";
+    switch (tab) {
+    case tpHome: perf_tab = "home"; break;
+    case tp3DEditor: perf_tab = "prepare"; break;
+    case tpPreview: perf_tab = "preview"; break;
+    case tpMonitor: perf_tab = "device"; break;
+    case tpMultiDevice: perf_tab = "multi_device"; break;
+    case tpProject: perf_tab = "project"; break;
+    case tpCalibration: perf_tab = "calibration"; break;
+    case tpAuxiliary: perf_tab = "auxiliary"; break;
+    case toDebugTool: perf_tab = "debug"; break;
+    default: break;
+    }
+    BUTING_PERF_SPAN_D("topbar", "MainFrame::select_tab", "switch_tab", nullptr, perf_tab);
     //bool tabpanel_was_hidden = false;
 
     // Controls on page are created on active page of active tab now.

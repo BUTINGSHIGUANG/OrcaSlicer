@@ -1,4 +1,5 @@
 #include "libslic3r/libslic3r.h"
+#include <cstdlib>
 #include "Selection.hpp"
 
 #include "3DScene.hpp"
@@ -255,8 +256,14 @@ void Selection::remove(unsigned int volume_idx)
 
 void Selection::add_object(unsigned int object_idx, bool as_single_selection)
 {
-    if (!m_valid)
-        return;
+    if (!m_valid) {
+        // buting_perf test hook: in a headless session the GL picking
+        // selection may never become valid. Allow the probe to force a
+        // selection so toolbar/gizmo/menu actions can be exercised.
+        if (std::getenv("BUTING_PERF_FORCE_SELECTION") == nullptr)
+            return;
+        m_valid = true;
+    }
 
     std::vector<unsigned int> volume_idxs = get_volume_idxs_from_object(object_idx);
     if ((!as_single_selection && contains_all_volumes(volume_idxs)) ||
@@ -329,8 +336,12 @@ void Selection::remove_instance(unsigned int object_idx, unsigned int instance_i
 
 void Selection::add_volume(unsigned int object_idx, unsigned int volume_idx, int instance_idx, bool as_single_selection)
 {
-    if (!m_valid)
-        return;
+    if (!m_valid) {
+        // buting_perf test hook, same rationale as add_object().
+        if (std::getenv("BUTING_PERF_FORCE_SELECTION") == nullptr)
+            return;
+        m_valid = true;
+    }
 
     std::vector<unsigned int> volume_idxs = get_volume_idxs_from_volume(object_idx, instance_idx, volume_idx);
     if ((!as_single_selection && contains_all_volumes(volume_idxs)) ||
@@ -580,8 +591,11 @@ void Selection::set_printable(bool printable)
 
 void Selection::add_all()
 {
-    if (!m_valid)
-        return;
+    if (!m_valid) {
+        if (std::getenv("BUTING_PERF_FORCE_SELECTION") == nullptr)
+            return;
+        m_valid = true;
+    }
 
     unsigned int count = 0;
     for (unsigned int i = 0; i < (unsigned int)m_volumes->size(); ++i) {

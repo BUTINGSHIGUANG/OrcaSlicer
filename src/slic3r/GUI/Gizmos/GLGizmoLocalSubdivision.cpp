@@ -10,6 +10,7 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GUI.hpp"
@@ -1053,6 +1054,7 @@ bool GLGizmoLocalSubdivision::confirm_face_budget(int level)
 
 void GLGizmoLocalSubdivision::apply_subdivision()
 {
+    BUTING_PERF_SPAN("gizmo", "GLGizmoLocalSubdivision::apply_subdivision", "subdivision_apply");
     ModelObject* mo = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     if (mo == nullptr)
         return;

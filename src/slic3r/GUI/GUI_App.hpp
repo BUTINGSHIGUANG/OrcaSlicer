@@ -267,6 +267,12 @@ public:
 
     static void log_version_info();
 
+    // buting_perf: generic per-control click timing. Every wx button event is
+    // timed from dispatch until the handler returns (or until CallAfter is
+    // processed), so button labels can be compared without instrumenting each
+    // dialog individually.
+    int FilterEvent(wxEvent& event) override;
+
 private:
     bool m_in_session_end{ false };
     wxTimer m_session_end_reset_timer; // fallback reset for a cancelled session end

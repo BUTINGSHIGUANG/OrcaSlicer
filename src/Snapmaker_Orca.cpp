@@ -66,6 +66,7 @@ using namespace nlohmann;
 #include "libslic3r/Format/OBJ.hpp"
 #include "libslic3r/Format/SL1.hpp"
 #include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "libslic3r/Time.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/BlacklistedLibraryCheck.hpp"
@@ -5121,7 +5122,11 @@ int CLI::run(int argc, char **argv)
                                     if (ret) {
                                         BOOST_LOG_TRIVIAL(warning) << "plate "<< index+1<< ": load Slicing data error, ret=" << ret;
                                         BOOST_LOG_TRIVIAL(warning) << "plate "<< index+1<< ": switch normal slicing";
-                                        print->process();
+                                        {
+                                            BUTING_PERF_SPAN_D("slice", "CLI::run", "cli_print_process", nullptr,
+                                                               (std::string("plate=") + std::to_string(index + 1)).c_str());
+                                            print->process();
+                                        }
                                     }
                                     else {
                                         BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ": load cached data success, go on.";
@@ -5131,12 +5136,20 @@ int CLI::run(int argc, char **argv)
                                             cli_status_callback(slicing_status);
                                         }
 #endif
-                                        print->process(nullptr, true);
+                                        {
+                                            BUTING_PERF_SPAN_D("slice", "CLI::run", "cli_print_process", nullptr,
+                                                               (std::string("plate=") + std::to_string(index + 1)).c_str());
+                                            print->process(nullptr, true);
+                                        }
                                         BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ": finished print::process.";
                                     }
                                 }
                                 else {
-                                    print->process(&time_using_cache);
+                                    {
+                                        BUTING_PERF_SPAN_D("slice", "CLI::run", "cli_print_process", nullptr,
+                                                           (std::string("plate=") + std::to_string(index + 1)).c_str());
+                                        print->process(&time_using_cache);
+                                    }
                                     BOOST_LOG_TRIVIAL(info) << "print::process: first time_using_cache is " << time_using_cache << " secs.";
                                 }
                                 if (printer_technology == ptFFF) {
@@ -5190,7 +5203,11 @@ int CLI::run(int argc, char **argv)
                                     }
                                     BOOST_LOG_TRIVIAL(info) << "process finished, will export gcode temporily to " << outfile << std::endl;
                                     temp_time = (long long)Slic3r::Utils::get_current_time_utc();
-                                    outfile = print_fff->export_gcode(outfile, gcode_result, nullptr);
+                                    {
+                                        BUTING_PERF_SPAN_D("slice", "CLI::run", "cli_export_gcode", nullptr,
+                                                           (std::string("plate=") + std::to_string(index + 1)).c_str());
+                                        outfile = print_fff->export_gcode(outfile, gcode_result, nullptr);
+                                    }
                                     time_using_cache = time_using_cache + ((long long)Slic3r::Utils::get_current_time_utc() - temp_time);
                                     BOOST_LOG_TRIVIAL(info) << "export_gcode finished: time_using_cache update to " << time_using_cache << " secs.";
 

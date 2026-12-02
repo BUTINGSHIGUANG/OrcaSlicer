@@ -36,6 +36,7 @@
 //#include "RemovableDriveManager.hpp"
 
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 
 namespace Slic3r {
 
@@ -195,6 +196,9 @@ std::string BackgroundSlicingProcess::output_filepath_for_project(const boost::f
 void BackgroundSlicingProcess::process_fff()
 {
     assert(m_print == m_fff_print);
+    GUI::PartPlate* perf_plate = this->get_current_plate();
+    const std::string perf_detail = std::string("plate=") + std::to_string(perf_plate ? perf_plate->get_index() : -1);
+    BUTING_PERF_SPAN_D("slice", "BackgroundSlicingProcess::process_fff", "process_fff", nullptr, perf_detail.c_str());
     m_fff_print->is_BBL_printer() = wxGetApp().preset_bundle->is_bbl_vendor();
 	//BBS: add the logic to process from an existed gcode file
 	if (m_print->finished()) {
@@ -226,7 +230,10 @@ void BackgroundSlicingProcess::process_fff()
 		m_gcode_result->reset();
 
 		BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: gcode_result reseted, will start print::process")%__LINE__;
-		m_print->process();
+		{
+			BUTING_PERF_SPAN_D("slice", "BackgroundSlicingProcess::process_fff", "print_process", nullptr, perf_detail.c_str());
+			m_print->process();
+		}
 		BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: after print::process, send slicing complete event to gui...")%__LINE__;
 
 		wxCommandEvent evt(m_event_slicing_completed_id);
@@ -237,7 +244,10 @@ void BackgroundSlicingProcess::process_fff()
 
 		//BBS: add plate index into render params
 		m_temp_output_path = this->get_current_plate()->get_tmp_gcode_path();
-		m_fff_print->export_gcode(m_temp_output_path, m_gcode_result, [this](const ThumbnailsParams& params) { return this->render_thumbnails(params); });
+		{
+			BUTING_PERF_SPAN_D("slice", "BackgroundSlicingProcess::process_fff", "export_gcode", nullptr, perf_detail.c_str());
+			m_fff_print->export_gcode(m_temp_output_path, m_gcode_result, [this](const ThumbnailsParams& params) { return this->render_thumbnails(params); });
+		}
 		if(m_fff_print->is_BBL_printer())
 			run_post_process_scripts(m_temp_output_path, false, "File", m_temp_output_path, m_fff_print->full_print_config());
 
@@ -274,7 +284,13 @@ static void write_thumbnail(Zipper& zipper, const ThumbnailData& data)
 void BackgroundSlicingProcess::process_sla()
 {
     assert(m_print == m_sla_print);
-    m_print->process();
+    GUI::PartPlate* perf_plate = this->get_current_plate();
+    const std::string perf_detail = std::string("plate=") + std::to_string(perf_plate ? perf_plate->get_index() : -1);
+    BUTING_PERF_SPAN_D("slice", "BackgroundSlicingProcess::process_sla", "process_sla", nullptr, perf_detail.c_str());
+    {
+        BUTING_PERF_SPAN_D("slice", "BackgroundSlicingProcess::process_sla", "print_process", nullptr, perf_detail.c_str());
+        m_print->process();
+    }
     if (this->set_step_started(bspsGCodeFinalize)) {
         if (! m_export_path.empty()) {
 			wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, new wxCommandEvent(m_event_export_began_id));

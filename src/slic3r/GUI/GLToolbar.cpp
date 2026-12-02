@@ -7,6 +7,7 @@
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/ButingPerf.hpp"
 
 #include <wx/event.h>
 #include <wx/bitmap.h>
@@ -786,6 +787,12 @@ bool GLToolbar::on_mouse(wxMouseEvent& evt, GLCanvas3D& parent)
             m_mouse_capture.left = true;
             m_mouse_capture.parent = &parent;
             processed = true;
+            if (item_id != -2 && !m_items[item_id]->is_separator()) {
+                const std::string hit_detail = std::string("item=") + m_items[item_id]->get_name() +
+                    ",enabled=" + (m_items[item_id]->is_disabled() ? "0" : "1") +
+                    ",visible=" + (m_items[item_id]->is_visible() ? "1" : "0");
+                BUTING_PERF_MARK_D("toolbar", "GLToolbar::on_mouse", "toolbar_hit", nullptr, hit_detail.c_str());
+            }
             if (item_id != -2 && !m_items[item_id]->is_separator() && !m_items[item_id]->is_disabled() &&
                 (m_pressed_toggable_id == -1 || m_items[item_id]->get_last_action_type() == GLToolbarItem::Left)) {
                 // mouse is inside an icon
@@ -929,7 +936,17 @@ void GLToolbar::do_action(GLToolbarItem::EActionType type, int item_id, GLCanvas
     if (m_pressed_toggable_id == -1 || m_pressed_toggable_id == item_id) {
         if (0 <= item_id && item_id < (int)m_items.size()) {
             GLToolbarItem* item = m_items[item_id];
+            if (item != nullptr && !item->is_separator()) {
+                const std::string attempt_detail = std::string("item=") + item->get_name() +
+                    ",button=" + (type == GLToolbarItem::Right ? "right" : "left") +
+                    ",enabled=" + (item->is_disabled() ? "0" : "1") +
+                    ",visible=" + (item->is_visible() ? "1" : "0");
+                BUTING_PERF_MARK_D("toolbar", "GLToolbar::do_action", "toolbar_click_attempt", nullptr, attempt_detail.c_str());
+            }
             if (item != nullptr && !item->is_separator() && !item->is_disabled() && (!check_hover || item->is_hovered())) {
+                const std::string perf_detail =
+                    std::string("item=") + item->get_name() + ",button=" + (type == GLToolbarItem::Right ? "right" : "left");
+                BUTING_PERF_SPAN_D("toolbar", "GLToolbar::do_action", "toolbar_click", nullptr, perf_detail.c_str());
                 if ((type == GLToolbarItem::Right && item->is_right_toggable()) ||
                     (type == GLToolbarItem::Left && item->is_left_toggable())) {
                     GLToolbarItem::EState state = item->get_state();

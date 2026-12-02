@@ -5,6 +5,7 @@
 #include "GUI_Init.hpp"
 #include "WidgetInspector.hpp"
 #include "GUI_ObjectList.hpp"
+#include "ButingPerfSelfTest.hpp"
 #include "GUI_Factories.hpp"
 #include "slic3r/GUI/UserManager.hpp"
 #include "slic3r/GUI/TaskManager.hpp"
@@ -35,6 +36,7 @@
 #include <iterator>
 #include <exception>
 #include <cstdlib>
+#include <cstring>
 #include <clocale>
 #include <regex>
 #include <thread>
@@ -105,6 +107,7 @@
 #include "../Utils/Http.hpp"
 #include "../Utils/InstanceID.hpp"
 #include "../Utils/SnapLogClient.hpp"
+#include "../Utils/ButingPerf.hpp"
 #include "../Utils/UndoRedo.hpp"
 #include "slic3r/Config/Snapshot.hpp"
 #include "Preferences.hpp"
@@ -867,6 +870,58 @@ static std::string read_cli_version_from_resources()
     return manifest ? Gateway::format_cli_version(*manifest) : std::string{};
 }
 
+int GUI_App::FilterEvent(wxEvent& event)
+{
+    // Generic buting_perf probe for wx buttons.  This catches standard wxButton,
+    // custom SideButton/BitmapButton-like controls, dialog buttons, and the
+    // top bar controls that do not have a dedicated span.  It intentionally
+    // does not filter wxEVT_MENU: menu items are already timed by the
+    // append_menu_item wrappers.
+    const wxEventType type = event.GetEventType();
+    const bool is_tool_event = type == wxEVT_TOOL || type == wxEVT_AUITOOLBAR_TOOL_DROPDOWN;
+    if (is_tool_event && ButingPerf::enabled()) {
+        wxWindow* win = dynamic_cast<wxWindow*>(event.GetEventObject());
+        if (wxAuiToolBar* tb = dynamic_cast<wxAuiToolBar*>(win)) {
+            const int id = event.GetId();
+            wxString label;
+            if (wxAuiToolBarItem* item = tb->FindTool(id))
+                label = item->GetLabel();
+            if (label.empty())
+                label = wxString::Format("id=%d", id);
+            std::string detail = std::string("label=") + label.utf8_string() + ",id=" + std::to_string(id) + ",class=wxAuiToolBar";
+            ButingPerf::Token token = ButingPerf::begin("topbar", "wxApp::FilterEvent", "toolbar_tool", nullptr, detail.c_str());
+            if (token) {
+                wxTheApp->CallAfter([token]() mutable {
+                    ButingPerf::end(token, "ok");
+                });
+            }
+        }
+    }
+    if ((type == wxEVT_BUTTON || type == wxEVT_TOGGLEBUTTON) && ButingPerf::enabled()) {
+        wxCommandEvent* cmd = dynamic_cast<wxCommandEvent*>(&event);
+        wxWindow*       win = dynamic_cast<wxWindow*>(event.GetEventObject());
+        if (cmd != nullptr) {
+            wxString label = cmd->GetString();
+            if (label.empty() && win != nullptr)
+                label = win->GetLabel();
+            if (label.empty() && win != nullptr)
+                label = win->GetName();
+            std::string cls = "wxWindow";
+            if (win != nullptr && win->GetClassInfo() != nullptr)
+                cls = wxString(win->GetClassInfo()->GetClassName()).utf8_string();
+            std::string detail = std::string("label=") + label.utf8_string() + ",class=" + cls +
+                                 (type == wxEVT_TOGGLEBUTTON ? ",event=toggle" : ",event=button");
+            ButingPerf::Token token = ButingPerf::begin("button", "wxApp::FilterEvent", "button_click", nullptr, detail.c_str());
+            if (token) {
+                wxTheApp->CallAfter([token]() mutable {
+                    ButingPerf::end(token, "ok");
+                });
+            }
+        }
+    }
+    return -1;
+}
+
 void GUI_App::log_version_info()
 {
     // Cache OS description on first call so that subsequent calls from background
@@ -1258,6 +1313,10 @@ void GUI_App::post_init()
     // Sets window property to mainframe so other instances can indentify it.
     OtherInstanceMessageHandler::init_windows_properties(mainframe, m_instance_hash_int);
 #endif //WIN32
+
+    // Local buting_perf direct-call self-test. Inert unless BUTING_PERF_SELFTEST is set.
+    if (std::getenv("BUTING_PERF_SELFTEST") != nullptr)
+        CallAfter([this] { ButingPerfSelfTest::run_if_requested(plater_); });
 }
 
 wxDEFINE_EVENT(EVT_ENTER_FORCE_UPGRADE, wxCommandEvent);
@@ -3017,6 +3076,32 @@ bool GUI_App::on_init_inner()
 
         if (! plater_)
             return;
+
+        // buting_perf test hook: select objects once so toolbar/gizmo/menu
+        // actions that require a selection can be exercised by the local probe.
+        {
+            static bool perf_selected = false;
+            static auto perf_last_select = std::chrono::steady_clock::now();
+            const char* mode = std::getenv("BUTING_PERF_SELECT");
+            if (mode != nullptr && !plater_->model().objects.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool select_all_mode = std::strcmp(mode, "all") == 0;
+                if (!perf_selected || (select_all_mode && now - perf_last_select > std::chrono::seconds(1))) {
+                    ButingPerf::mark("test", "perf_select", "select_attempt", nullptr, mode);
+                    if (select_all_mode) {
+                        plater_->select_all();
+                        perf_selected = !plater_->get_selection().is_empty();
+                        perf_last_select = now;
+                    } else if (std::strcmp(mode, "first") == 0) {
+                        GLCanvas3D* canvas = plater_->get_view3D_canvas3D();
+                        canvas->get_selection().add_object(0, true);
+                        canvas->post_event(SimpleEvent(EVT_GLCANVAS_OBJECT_SELECT));
+                        perf_selected = !canvas->get_selection().is_empty();
+                    }
+                    ButingPerf::mark("test", "perf_select", perf_selected ? "selected" : "empty", nullptr, mode);
+                }
+            }
+        }
 
         // BBS
         //this->obj_manipul()->update_if_dirty();
