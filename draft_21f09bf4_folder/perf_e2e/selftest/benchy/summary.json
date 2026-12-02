@@ -1,0 +1,431 @@
+[
+  {
+    "case": "orient",
+    "exit": 3221225477,
+    "timed_out": false,
+    "elapsed_s": 20.908,
+    "ok": true,
+    "reason": "orientation changed",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=b5a7bb6ca2da58f2",
+    "artifact": "",
+    "artifact_size": "0",
+    "artifact_hash": "0",
+    "selftest_dur_us": 11632408,
+    "spans": [
+      {
+        "step": "orient_dispatch",
+        "func": "Plater::orient",
+        "detail": "",
+        "dur_us": 497,
+        "result": "ok"
+      },
+      {
+        "step": "orient_job",
+        "func": "OrientJob::process",
+        "detail": "",
+        "dur_us": 615375,
+        "result": "ok"
+      },
+      {
+        "step": "orient_finalize",
+        "func": "OrientJob::finalize",
+        "detail": "",
+        "dur_us": 2267,
+        "result": "ok"
+      },
+      {
+        "step": "orient",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\orient",
+        "dur_us": 1249291,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "arrange",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 22.394,
+    "ok": true,
+    "reason": "arrangement moved objects",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=2,vol=2,inst=2,tri=450308,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=4450f3c96bd18cf2",
+    "artifact": "",
+    "artifact_size": "0",
+    "artifact_hash": "0",
+    "selftest_dur_us": 13868236,
+    "spans": [
+      {
+        "step": "arrange_dispatch",
+        "func": "Plater::arrange",
+        "detail": "",
+        "dur_us": 464,
+        "result": "ok"
+      },
+      {
+        "step": "arrange_job",
+        "func": "ArrangeJob::process",
+        "detail": "",
+        "dur_us": 17962,
+        "result": "ok"
+      },
+      {
+        "step": "arrange_finalize",
+        "func": "ArrangeJob::finalize",
+        "detail": "",
+        "dur_us": 134282,
+        "result": "ok"
+      },
+      {
+        "step": "arrange",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\arrange",
+        "dur_us": 3210725,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "cut",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 20.678,
+    "ok": true,
+    "reason": "cut produced upper/lower objects",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=2,vol=2,inst=2,tri=230422,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=a5b40556b9484bf4",
+    "artifact": "",
+    "artifact_size": "0",
+    "artifact_hash": "0",
+    "selftest_dur_us": 11950338,
+    "spans": [
+      {
+        "step": "cut_perform",
+        "func": "Cut::perform_with_plane",
+        "detail": "",
+        "dur_us": 208193,
+        "result": "ok"
+      },
+      {
+        "step": "cut_apply",
+        "func": "Plater::apply_cut_object_to_model",
+        "detail": "",
+        "dur_us": 388484,
+        "result": "ok"
+      },
+      {
+        "step": "cut",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\cut",
+        "dur_us": 1181910,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "mesh_boolean",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 22.825,
+    "ok": true,
+    "reason": "union mesh generated",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=2,inst=1,tri=225166,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=b0204a7e03592d95",
+    "artifact": "",
+    "artifact_size": "225242",
+    "artifact_hash": "0",
+    "selftest_dur_us": 14125611,
+    "spans": [
+      {
+        "step": "mesh_boolean_core",
+        "func": "MeshBoolean::mcut::make_boolean",
+        "detail": "",
+        "dur_us": 3151311,
+        "result": "ok"
+      },
+      {
+        "step": "mesh_boolean",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\mesh_boolean",
+        "dur_us": 3423616,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "simplify",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 20.139,
+    "ok": true,
+    "reason": "triangle count reduced",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=112576,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=1d888f813334f45f",
+    "artifact": "",
+    "artifact_size": "112576",
+    "artifact_hash": "0",
+    "selftest_dur_us": 11546851,
+    "spans": [
+      {
+        "step": "open_gizmo",
+        "func": "GLGizmosManager::open_gizmo",
+        "detail": "gizmo=14",
+        "dur_us": 126,
+        "result": "ok"
+      },
+      {
+        "step": "simplify_qec",
+        "func": "its_quadric_edge_collapse",
+        "detail": "",
+        "dur_us": 227204,
+        "result": "ok"
+      },
+      {
+        "step": "simplify_set_mesh",
+        "func": "ModelVolume::set_mesh_preserving_init_shift",
+        "detail": "",
+        "dur_us": 6079,
+        "result": "ok"
+      },
+      {
+        "step": "simplify",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\simplify",
+        "dur_us": 892575,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "local_subdivision",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 21.842,
+    "ok": true,
+    "reason": "local subdivision increased facets",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=900550,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=aa69ab91bdab5d4f",
+    "artifact": "",
+    "artifact_size": "900550",
+    "artifact_hash": "0",
+    "selftest_dur_us": 12663603,
+    "spans": [
+      {
+        "step": "open_gizmo",
+        "func": "GLGizmosManager::open_gizmo",
+        "detail": "gizmo=16",
+        "dur_us": 88201,
+        "result": "ok"
+      },
+      {
+        "step": "local_subdivision_core",
+        "func": "TriangleMeshDeal::smooth_triangle_mesh_local",
+        "detail": "",
+        "dur_us": 1108390,
+        "result": "ok"
+      },
+      {
+        "step": "local_subdivision_set_mesh",
+        "func": "ModelVolume::set_mesh_preserving_init_shift",
+        "detail": "",
+        "dur_us": 432424,
+        "result": "ok"
+      },
+      {
+        "step": "local_subdivision",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\local_subdivision",
+        "dur_us": 2185286,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "global_subdivision",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 22.305,
+    "ok": true,
+    "reason": "subdivision increased facets",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=900616,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=cc10bec8880de117",
+    "artifact": "",
+    "artifact_size": "900616",
+    "artifact_hash": "0",
+    "selftest_dur_us": 13047248,
+    "spans": [
+      {
+        "step": "global_subdivision",
+        "func": "ObjectList::smooth_mesh",
+        "detail": "",
+        "dur_us": 1882,
+        "result": "ok"
+      },
+      {
+        "step": "global_subdivision_core",
+        "func": "TriangleMeshDeal::smooth_triangle_mesh",
+        "detail": "3DBenchy",
+        "dur_us": 525493,
+        "result": "ok"
+      },
+      {
+        "step": "global_subdivision",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\global_subdivision",
+        "dur_us": 2408428,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "paint_support",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 20.604,
+    "ok": true,
+    "reason": "facet painting stored",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=225154,sup=1,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=a746b3753c2cc940",
+    "artifact": "",
+    "artifact_size": "225154",
+    "artifact_hash": "0",
+    "selftest_dur_us": 11487875,
+    "spans": [
+      {
+        "step": "open_gizmo",
+        "func": "GLGizmosManager::open_gizmo",
+        "detail": "gizmo=6",
+        "dur_us": 92456,
+        "result": "ok"
+      },
+      {
+        "step": "paint_seed_fill",
+        "func": "TriangleSelector::seed_fill",
+        "detail": "",
+        "dur_us": 19992,
+        "result": "ok"
+      },
+      {
+        "step": "paint_facet_set",
+        "func": "FacetsAnnotation::set",
+        "detail": "",
+        "dur_us": 8762,
+        "result": "ok"
+      },
+      {
+        "step": "paint_support",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\paint_support",
+        "dur_us": 788904,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "brim_ears",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 20.898,
+    "ok": true,
+    "reason": "brim point stored",
+    "changed": "1",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=18,ranges=0,profile=0,hash=45c7268e1f19289c",
+    "artifact": "",
+    "artifact_size": "18",
+    "artifact_hash": "0",
+    "selftest_dur_us": 11459119,
+    "spans": [
+      {
+        "step": "open_gizmo",
+        "func": "GLGizmosManager::open_gizmo",
+        "detail": "gizmo=15",
+        "dur_us": 114430,
+        "result": "ok"
+      },
+      {
+        "step": "brim_auto_generate",
+        "func": "GLGizmoBrimEars::auto_generate",
+        "detail": "",
+        "dur_us": 3028,
+        "result": "ok"
+      },
+      {
+        "step": "brim_update_model",
+        "func": "GLGizmoBrimEars::update_model_object",
+        "detail": "",
+        "dur_us": 15,
+        "result": "ok"
+      },
+      {
+        "step": "brim_ears",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\brim_ears",
+        "dur_us": 804780,
+        "result": "ok"
+      }
+    ]
+  },
+  {
+    "case": "slice",
+    "exit": 0,
+    "timed_out": false,
+    "elapsed_s": 21.519,
+    "ok": true,
+    "reason": "slice result valid layers=240 estimated_s=2460.22 bytes=3343117",
+    "changed": "0",
+    "before": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "after": "obj=1,vol=1,inst=1,tri=225154,sup=0,seam=0,fuzzy=0,color=0,brim=0,ranges=0,profile=0,hash=f3b311725dcded7c",
+    "artifact": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp/snapmaker_orca_model/Tue_Dec_01/12_58_32#99476#53/Metadata\\.99476.0.gcode",
+    "artifact_size": "3343117",
+    "artifact_hash": "3bcc4cc4c5afb470",
+    "selftest_dur_us": 12070571,
+    "spans": [
+      {
+        "step": "print_process",
+        "func": "BackgroundSlicingProcess::process_fff",
+        "detail": "plate=0",
+        "dur_us": 445564,
+        "result": "ok"
+      },
+      {
+        "step": "export_gcode",
+        "func": "BackgroundSlicingProcess::process_fff",
+        "detail": "plate=0",
+        "dur_us": 737273,
+        "result": "ok"
+      },
+      {
+        "step": "process_fff",
+        "func": "BackgroundSlicingProcess::process_fff",
+        "detail": "plate=0",
+        "dur_us": 1183428,
+        "result": "ok"
+      },
+      {
+        "step": "slice_ui_flow",
+        "func": "Plater::priv::on_slicing_began",
+        "detail": "slice_all=0",
+        "dur_us": 1198830,
+        "result": "ok"
+      },
+      {
+        "step": "slice",
+        "func": "ButingPerfSelfTest::run_case",
+        "detail": "model=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\models\\3DBenchy_U1_default.3mf out=D:\\workspace\\code\\OrcaSlicer_clipper2\\draft_21f09bf4_folder\\perf_e2e\\selftest\\benchy\\slice",
+        "dur_us": 1361966,
+        "result": "ok"
+      }
+    ]
+  }
+]
