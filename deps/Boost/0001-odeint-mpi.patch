@@ -1,0 +1,39 @@
+diff --git a/libs/numeric/odeint/CMakeLists.txt b/libs/numeric/odeint/CMakeLists.txt
+--- a/libs/numeric/odeint/CMakeLists.txt
++++ b/libs/numeric/odeint/CMakeLists.txt
+@@ -15,28 +15,33 @@ target_include_directories(boost_numeric_odeint INTERFACE include)
+ target_link_libraries(boost_numeric_odeint
+   INTERFACE
+     Boost::array
+     Boost::assert
+     Boost::bind
+     Boost::compute
+     Boost::config
+     Boost::core
+     Boost::function
+     Boost::fusion
+     Boost::iterator
+     Boost::math
+-    Boost::mpi
+-    Boost::mpl
+     Boost::multi_array
+     Boost::numeric_ublas
+     Boost::preprocessor
+     Boost::range
+     Boost::static_assert
+     Boost::throw_exception
+     Boost::type_traits
+     Boost::units
+     Boost::utility
+ )
+ 
++if(BOOST_ENABLE_MPI)
++  target_link_libraries(boost_numeric_odeint
++    INTERFACE
++      Boost::mpi
++  )
++endif()
++
+ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/CMakeLists.txt")
+ 
+   add_subdirectory(test)

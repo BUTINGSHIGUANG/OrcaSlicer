@@ -13,6 +13,14 @@ endif ()
 Snapmaker_Orca_add_cmake_project(Boost
     URL "https://github.com/boostorg/boost/releases/download/boost-1.84.0/boost-1.84.0.tar.gz"
     URL_HASH SHA256=4d27e9efed0f6f152dc28db6430b9d3dfb40c0345da7342eaa5a987dde57bd95
+    # Boost 1.84 links Boost::mpi unconditionally from odeint's CMakeLists, which
+    # fails at generate time when BOOST_ENABLE_MPI is OFF (the default here).
+    # The helper script is idempotent, so an already patched/cached source tree
+    # is accepted instead of failing with "patch does not apply".
+    PATCH_COMMAND ${CMAKE_COMMAND}
+        -DBOOST_SRC_DIR=${CMAKE_BINARY_DIR}/dep_Boost-prefix/src/dep_Boost
+        -DBOOST_PATCH=${CMAKE_CURRENT_LIST_DIR}/0001-odeint-mpi.patch
+        -P ${CMAKE_CURRENT_LIST_DIR}/apply_boost_patches.cmake
     LIST_SEPARATOR |
     CMAKE_ARGS
         -DBOOST_EXCLUDE_LIBRARIES:STRING=contract|fiber|numpy|stacktrace|wave|test
