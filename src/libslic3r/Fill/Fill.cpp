@@ -1184,7 +1184,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 			}
 			if (! overlap_band.empty()) {
 				const double fw = std::max(0.40, double(sf.params.flow.width()));
-				const coord_t r_expand = coord_t(scale_(0.18 * fw));
+				const coord_t r_expand = coord_t(scale_(0.5 * fw + 0.25));
 				ExPolygons expanded = intersection_ex(
 					offset_ex(sf.expolygons, float(r_expand)),
 					union_ex(overlap_band));
@@ -1349,7 +1349,114 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			if (! orig_domain.empty())
 				orig_domain = union_ex(orig_domain);
 		}
+		const double trim_seam     = double(scale_(0.015));
+		const double min_piece     = double(scale_(0.30));
+		const double same_pt       = double(scale_(0.01));
 		const double stub_prune_len = double(scale_(1.50));
+		auto trim_pl_front = [](Polyline &pl, double trim_len) {
+			double rem = trim_len;
+			while (pl.points.size() >= 2 && rem > 1e-6) {
+				const double seg_len = std::hypot(double(pl.points[1].x() - pl.points[0].x()), double(pl.points[1].y() - pl.points[0].y()));
+				if (seg_len <= rem + 1e-6) {
+					rem -= seg_len;
+					pl.points.erase(pl.points.begin());
+				} else {
+					const double f = rem / seg_len;
+					pl.points[0] = Point(
+						coord_t(std::llround(double(pl.points[0].x()) + f * double(pl.points[1].x() - pl.points[0].x()))),
+						coord_t(std::llround(double(pl.points[0].y()) + f * double(pl.points[1].y() - pl.points[0].y()))));
+					rem = 0.;
+				}
+			}
+		};
+		auto trim_pl_back = [](Polyline &pl, double trim_len) {
+			double rem = trim_len;
+			while (pl.points.size() >= 2 && rem > 1e-6) {
+				const size_t n = pl.points.size();
+				const double seg_len = std::hypot(double(pl.points[n - 1].x() - pl.points[n - 2].x()), double(pl.points[n - 1].y() - pl.points[n - 2].y()));
+				if (seg_len <= rem + 1e-6) {
+					rem -= seg_len;
+					pl.points.pop_back();
+				} else {
+					const double f = rem / seg_len;
+					pl.points[n - 1] = Point(
+						coord_t(std::llround(double(pl.points[n - 1].x()) + f * double(pl.points[n - 2].x() - pl.points[n - 1].x()))),
+						coord_t(std::llround(double(pl.points[n - 1].y()) + f * double(pl.points[n - 2].y() - pl.points[n - 1].y()))));
+					rem = 0.;
+				}
+			}
+		};
+		auto clip_sparse_to_domain = [&](auto &self, ExtrusionEntitiesPtr &entities, size_t start_idx) -> void {
+			ExtrusionEntitiesPtr kept;
+			kept.reserve(entities.size() - start_idx);
+			for (size_t i = start_idx; i < entities.size(); ++i) {
+				ExtrusionEntity *ent = entities[i];
+				if (auto *coll = dynamic_cast<ExtrusionEntityCollection *>(ent)) {
+					self(self, coll->entities, 0);
+					if (coll->entities.empty())
+						delete coll;
+					else
+						kept.push_back(coll);
+				} else if (auto *ep = dynamic_cast<ExtrusionPath *>(ent)) {
+					Polylines clipped = intersection_pl(Polylines { ep->polyline }, orig_domain);
+					if (clipped.empty()) {
+						delete ep;
+					} else if (clipped.size() == 1 && clipped[0].length() >= ep->polyline.length() - same_pt) {
+						kept.push_back(ep);
+					} else {
+						for (Polyline &cpl : clipped) {
+							if (cpl.points.size() < 2)
+								continue;
+							if (cpl.first_point().distance_to(ep->first_point()) > same_pt)
+								trim_pl_front(cpl, trim_seam);
+							if (cpl.points.size() >= 2 && cpl.last_point().distance_to(ep->last_point()) > same_pt)
+								trim_pl_back(cpl, trim_seam);
+							if (cpl.points.size() >= 2 && cpl.length() >= min_piece)
+								kept.push_back(new ExtrusionPath(std::move(cpl), *ep));
+						}
+						delete ep;
+					}
+				} else if (auto *emp = dynamic_cast<ExtrusionMultiPath *>(ent)) {
+					bool any_modified = false;
+					std::vector<ExtrusionPath *> emp_pieces;
+					for (const ExtrusionPath &sub : emp->paths) {
+						if (sub.polyline.points.size() < 2) {
+							any_modified = true;
+							continue;
+						}
+						Polylines clipped = intersection_pl(Polylines { sub.polyline }, orig_domain);
+						if (clipped.size() == 1 && clipped[0].length() >= sub.polyline.length() - same_pt) {
+							emp_pieces.push_back(new ExtrusionPath(sub));
+						} else {
+							any_modified = true;
+							for (Polyline &cpl : clipped) {
+								if (cpl.points.size() < 2)
+									continue;
+								if (cpl.first_point().distance_to(sub.first_point()) > same_pt)
+									trim_pl_front(cpl, trim_seam);
+								if (cpl.points.size() >= 2 && cpl.last_point().distance_to(sub.last_point()) > same_pt)
+									trim_pl_back(cpl, trim_seam);
+								if (cpl.points.size() >= 2 && cpl.length() >= min_piece)
+									emp_pieces.push_back(new ExtrusionPath(std::move(cpl), sub));
+							}
+						}
+					}
+					if (! any_modified) {
+						for (ExtrusionPath *p : emp_pieces)
+							delete p;
+						kept.push_back(emp);
+					} else {
+						delete emp;
+						for (ExtrusionPath *p : emp_pieces)
+							kept.push_back(p);
+					}
+				} else {
+					kept.push_back(ent);
+				}
+			}
+			entities.resize(start_idx);
+			entities.insert(entities.end(), kept.begin(), kept.end());
+		};
 		auto prune_stray_stubs = [&](auto &self, ExtrusionEntitiesPtr &entities, size_t start_idx) -> void {
 			size_t write_idx = start_idx;
 			for (size_t i = start_idx; i < entities.size(); ++i) {
@@ -1410,8 +1517,12 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
 				dst_fills);
-			if (! orig_domain.empty() && dst_fills.size() > before_cnt)
-				prune_stray_stubs(prune_stray_stubs, dst_fills, before_cnt);
+			if (! orig_domain.empty() && dst_fills.size() > before_cnt) {
+				if (surface_fill.surface.surface_type == stInternal)
+					clip_sparse_to_domain(clip_sparse_to_domain, dst_fills, before_cnt);
+				else
+					prune_stray_stubs(prune_stray_stubs, dst_fills, before_cnt);
+			}
 		}
     }
 

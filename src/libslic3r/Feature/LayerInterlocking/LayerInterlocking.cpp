@@ -585,6 +585,75 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
 
             // Exact mutually disjoint base partition {D_m^(0)} summing to U_C.
             std::vector<ExPolygons> base_domains    = compute_disjoint_base_partition(member_contact, u_closed, contact_distance);
+
+            // V3.3: On exposed top or bottom exterior layers ONLY, each region prints its full closed
+            // outer wall along the exact gap-free CAD seam (`base_domains[m]`), giving clean visual seams
+            // with zero vertical-turnaround interference and negligible overall stiffness change.
+            const ExPolygons seam_win = offset_ex(cluster_contacts, float(scale_(1.0)));
+            ExPolygons       u_below, u_above;
+            for (size_t m = 0; m < K; ++m) {
+                const BodyLayerKey &key  = ctx.nodes[m_indices[m]];
+                const Body         &b    = bodies[key.first];
+                const size_t        lidx = key.second;
+                if (lidx > 0) {
+                    if (const Layer *prev_l = body_layer(b, lidx - 1)) {
+                        ExPolygons sl = body_slices(b, *prev_l);
+                        if (! sl.empty())
+                            expolygons_append(u_below, intersection_ex(sl, seam_win));
+                    }
+                }
+                if (lidx + 1 < body_layer_count(b)) {
+                    if (const Layer *next_l = body_layer(b, lidx + 1)) {
+                        ExPolygons sl = body_slices(b, *next_l);
+                        if (! sl.empty())
+                            expolygons_append(u_above, intersection_ex(sl, seam_win));
+                    }
+                }
+            }
+            if (! u_below.empty())
+                u_below = union_ex(u_below);
+            if (! u_above.empty())
+                u_above = union_ex(u_above);
+            const double contact_area = area(cluster_contacts);
+            const bool exposed_bot = u_below.empty() ||
+                area(diff_ex(cluster_contacts, offset_ex(u_below, float(scale_(0.25))))) >= 0.50 * contact_area;
+            const bool exposed_top = u_above.empty() ||
+                area(diff_ex(cluster_contacts, offset_ex(u_above, float(scale_(0.25))))) >= 0.50 * contact_area;
+            const bool is_top_or_bot_skin = (contact_area > 0.0) && (exposed_bot || exposed_top);
+
+            if (is_top_or_bot_skin) {
+                const ExPolygons skin_corridor = intersection_ex(offset_ex(cluster_contacts, float(scale_(0.80))), u_closed);
+                for (size_t m = 0; m < K; ++m) {
+                    const BodyLayerKey &key   = ctx.nodes[m_indices[m]];
+                    const Body         &b     = bodies[key.first];
+                    Layer              &layer = *body_layer(b, key.second);
+                    const Point         inv_shift(-b.shift.x(), -b.shift.y());
+
+                    capture_base_lslices(layer);
+
+                    ExPolygons full_skin = member_non_contact[m];
+                    expolygons_append(full_skin, base_domains[m]);
+                    if (! full_skin.empty())
+                        full_skin = union_ex(full_skin);
+                    translate(full_skin, inv_shift);
+
+                    LayerInterlockingDelta::SilhouettePartition part;
+                    part.region_index       = b.region_index;
+                    part.cluster_id         = local_cluster_id;
+                    part.non_contact_slices = std::move(full_skin);
+                    layer.layer_interlocking.partitions.emplace_back(std::move(part));
+
+                    if (! skin_corridor.empty()) {
+                        ExPolygons corr_loc = skin_corridor;
+                        translate(corr_loc, inv_shift);
+                        append_expolygons_union(layer.layer_interlocking.corridor, std::move(corr_loc));
+                    }
+                }
+                ++local_cluster_id;
+                ++cluster_total;
+                continue;
+            }
+
             std::vector<ExPolygons> shifted_domains = base_domains;
 
             // Multi-party junction conflict mask J_{ijk} when >= 3 bodies meet on this slice.
