@@ -1149,6 +1149,34 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		}
 	}
 
+	// V3 TPU bonding: expand fill polygons co-linearly into the neighboring region's fill cavity
+	// around shifted_seam_line after all surface typing has finalized.
+	if (! layer.layer_interlocking.partitions.empty()) {
+		for (SurfaceFill &sf : surface_fills) {
+			if (sf.expolygons.empty() || sf.params.bridge || sf.surface.surface_type == stInternalVoid)
+				continue;
+			ExPolygons overlap_band;
+			for (size_t r_idx : sf.region_id_group) {
+				const LayerInterlockingDelta::SilhouettePartition *part =
+					layer.layer_interlocking.find_partition(int(r_idx));
+				if (part == nullptr)
+					continue;
+				const ExPolygons &cand = sf.surface.is_solid() ?
+					part->fill_overlap_solid :
+					(sf.surface.surface_type == stInternal ? part->fill_overlap_sparse : ExPolygons{});
+				if (! cand.empty())
+					expolygons_append(overlap_band, cand);
+			}
+			if (! overlap_band.empty()) {
+				ExPolygons adj = intersection_ex(
+					union_ex(overlap_band),
+					offset_ex(sf.expolygons, float(scale_(0.80))));
+				if (! adj.empty())
+					sf.expolygons = union_ex(sf.expolygons, adj);
+			}
+		}
+	}
+
 	return surface_fills;
 }
 
@@ -1196,9 +1224,11 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
     for (SurfaceFill &surface_fill : surface_fills) {
+        const LayerInterlockingDelta::SilhouettePartition *part =
+            this->layer_interlocking.find_partition(int(surface_fill.region_id));
         // Create the filler object.
         std::unique_ptr<Fill> f = std::unique_ptr<Fill>(Fill::new_from_type(surface_fill.params.pattern));
-        f->set_bounding_box(bbox);
+        f->set_bounding_box((part != nullptr && part->has_shared_infill_bbox) ? part->shared_infill_bbox : bbox);
         f->layer_id = this->id();
         f->z 		= this->print_z;
         f->angle 	= surface_fill.params.angle;
@@ -1242,7 +1272,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         FillParams params;
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
-		params.dont_adjust		 = false; //  surface_fill.params.dont_adjust;
+		params.dont_adjust		 = (part != nullptr && surface_fill.surface.is_solid());
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;
 		params.resolution        = resolution;
@@ -1279,6 +1309,9 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         }
 		if (surface_fill.params.pattern == ipGrid)
 			params.can_reverse = false;
+		if (! surface_fill.surface.is_solid() && ! surface_fill.params.bridge &&
+			! this->layer_interlocking.no_anchor_zones.empty())
+			params.no_anchor_zones = &this->layer_interlocking.no_anchor_zones;
 		for (ExPolygon& expoly : surface_fill.expolygons) {
 
       f->no_overlap_expolygons = intersection_ex(surface_fill.no_overlap_expolygons, ExPolygons() = {expoly}, ApplySafetyOffset::Yes);

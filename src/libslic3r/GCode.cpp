@@ -8360,6 +8360,29 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
         append_role_based_fan_marker(erIroning, "_IRONING"sv, ironing_fan_speed >= 0 && path.role() == erIroning);
     };
 
+    const bool check_weld = m_config.layer_interlocking_enable.value &&
+        m_config.layer_interlocking_weld_boost.value &&
+        m_layer != nullptr &&
+        !m_layer->layer_interlocking.interface_weld_zones.empty() &&
+        !is_bridge(path.role()) &&
+        path.role() != erSupportMaterial &&
+        path.role() != erSupportMaterialInterface &&
+        path.role() != erSupportTransition &&
+        path.role() != erWipeTower &&
+        path.role() != erSkirt &&
+        path.role() != erBrim &&
+        m_layer->layer_interlocking.interface_weld_zones_bbox.overlap(get_extents(path.polyline));
+    const double weld_speed_scale = check_weld ? std::clamp(m_config.layer_interlocking_weld_speed_pct.value * 0.01, 0.10, 1.0) : 1.0;
+    const double weld_flow_scale  = check_weld ? std::clamp(m_config.layer_interlocking_weld_flow_pct.value * 0.01, 0.95, 1.20) : 1.0;
+    const auto is_point_in_weld_zone = [&](const Point& pt) -> bool {
+        if (!check_weld || !m_layer->layer_interlocking.interface_weld_zones_bbox.contains(pt))
+            return false;
+        for (const ExPolygon& ex : m_layer->layer_interlocking.interface_weld_zones)
+            if (ex.contains(pt))
+                return true;
+        return false;
+    };
+
     if (!variable_speed) {
         // F is mm per minute.
         if ((std::abs(writer().get_current_speed() - F) > EPSILON) || (std::abs(_mm3_per_mm - m_last_mm3_mm) > EPSILON)) {
@@ -8424,38 +8447,92 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
             }
             // BBS: use G1 if not enable arc fitting or has no arc fitting result or in spiral_mode mode or we are doing sloped extrusion
             // Attention: G2 and G3 is not supported in spiral_mode mode
-            if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr) {
+            if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr || check_weld) {
                 double path_length  = 0.;
                 double total_length = sloped == nullptr ? 0. : path.polyline.length() * SCALING_FACTOR;
+                bool   in_weld      = false;
+                const BoundingBox weld_bb = m_layer ? m_layer->layer_interlocking.interface_weld_zones_bbox : BoundingBox();
                 for (const Line& line : path.polyline.lines()) {
-                    std::string  tempDescription = description;
-                    const double line_length     = line.length() * SCALING_FACTOR;
-                    if (line_length < EPSILON)
+                    const double full_len = line.length() * SCALING_FACTOR;
+                    if (full_len < EPSILON)
                         continue;
-                    path_length += line_length;
-                    auto dE = e_per_mm * line_length;
-                    if (_needSAFC(path)) {
-                        auto oldE = dE;
-                        dE        = m_small_area_infill_flow_compensator->modify_flow(line_length, dE, path.role());
 
-                        if (m_config.gcode_comments && oldE > 0 && oldE != dE) {
-                            tempDescription += Slic3r::format(" | Old Flow Value: %0.5f Length: %0.5f", oldE, line_length);
+                    BoundingBox line_bb;
+                    line_bb.merge(line.a);
+                    line_bb.merge(line.b);
+                    const bool line_may_weld = check_weld && weld_bb.overlap(line_bb);
+                    const size_t n_sub = line_may_weld ? std::max<size_t>(1, size_t(std::ceil(full_len / 0.5))) : 1;
+
+                    auto emit_segment = [&](const Point &pa, const Point &pb, bool seg_weld) {
+                        const Line   sub_line(pa, pb);
+                        const double line_length = sub_line.length() * SCALING_FACTOR;
+                        if (line_length < EPSILON)
+                            return;
+
+                        if (check_weld && seg_weld != in_weld) {
+                            in_weld = seg_weld;
+                            gcode += m_writer.set_speed(in_weld ? (F * weld_speed_scale) : F, "", comment);
+                            if (m_enable_cooling_markers)
+                                gcode += in_weld ? ";_INTERLOCK_WELD_FAN_START\n" : ";_INTERLOCK_WELD_FAN_END\n";
                         }
-                    }
-                    if (sloped == nullptr) {
-                        // Normal extrusion
-                        gcode += m_writer.extrude_to_xy(this->point_to_gcode(line.b), dE,
-                                                        GCodeWriter::full_gcode_comment ? tempDescription : "",
-                                                        path.is_force_no_extrusion());
+
+                        std::string tempDescription = description;
+                        path_length += line_length;
+                        auto dE = e_per_mm * line_length * (in_weld ? weld_flow_scale : 1.0);
+                        if (_needSAFC(path)) {
+                            auto oldE = dE;
+                            dE        = m_small_area_infill_flow_compensator->modify_flow(line_length, dE, path.role());
+
+                            if (m_config.gcode_comments && oldE > 0 && oldE != dE) {
+                                tempDescription += Slic3r::format(" | Old Flow Value: %0.5f Length: %0.5f", oldE, line_length);
+                            }
+                        }
+                        if (sloped == nullptr) {
+                            // Normal extrusion
+                            gcode += m_writer.extrude_to_xy(this->point_to_gcode(sub_line.b), dE,
+                                                            GCodeWriter::full_gcode_comment ? tempDescription : "",
+                                                            path.is_force_no_extrusion());
+                        } else {
+                            // Sloped extrusion
+                            const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
+                            Vec2d dest2d                  = this->point_to_gcode(sub_line.b);
+                            Vec3d dest3d(dest2d(0), dest2d(1), get_sloped_z(z_ratio));
+                            gcode += m_writer.extrude_to_xyz(dest3d, dE * e_ratio, GCodeWriter::full_gcode_comment ? tempDescription : "",
+                                                             path.is_force_no_extrusion());
+                        }
+                    };
+
+                    if (n_sub == 1) {
+                        const Point mid((line.a.x() + line.b.x()) / 2, (line.a.y() + line.b.y()) / 2);
+                        emit_segment(line.a, line.b, line_may_weld && is_point_in_weld_zone(mid));
                     } else {
-                        // Sloped extrusion
-                        const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
-                        Vec2d dest2d                  = this->point_to_gcode(line.b);
-                        Vec3d dest3d(dest2d(0), dest2d(1), get_sloped_z(z_ratio));
-                        gcode += m_writer.extrude_to_xyz(dest3d, dE * e_ratio, GCodeWriter::full_gcode_comment ? tempDescription : "",
-                                                         path.is_force_no_extrusion());
+                        // Run-length coalescing: merge consecutive sub-intervals sharing the same weld state.
+                        Point run_start = line.a;
+                        bool  run_state = false;
+                        for (size_t s = 0; s < n_sub; ++s) {
+                            const double t0 = double(s) / double(n_sub);
+                            const double t1 = double(s + 1) / double(n_sub);
+                            const Point  pa = (s == 0) ? line.a : Point(
+                                coord_t(std::llround(lerp(double(line.a.x()), double(line.b.x()), t0))),
+                                coord_t(std::llround(lerp(double(line.a.y()), double(line.b.y()), t0))));
+                            const Point  pb = (s + 1 == n_sub) ? line.b : Point(
+                                coord_t(std::llround(lerp(double(line.a.x()), double(line.b.x()), t1))),
+                                coord_t(std::llround(lerp(double(line.a.y()), double(line.b.y()), t1))));
+                            const Point  mid((pa.x() + pb.x()) / 2, (pa.y() + pb.y()) / 2);
+                            const bool   seg_weld = is_point_in_weld_zone(mid);
+                            if (s == 0) {
+                                run_state = seg_weld;
+                            } else if (seg_weld != run_state) {
+                                emit_segment(run_start, pa, run_state);
+                                run_start = pa;
+                                run_state = seg_weld;
+                            }
+                        }
+                        emit_segment(run_start, line.b, run_state);
                     }
                 }
+                if (in_weld && m_enable_cooling_markers)
+                    gcode += ";_INTERLOCK_WELD_FAN_END\n";
             } else {
                 // BBS: start to generate gcode from arc fitting data which includes line and arc
                 const std::vector<PathFittingData>& fitting_result = path.polyline.fitting_result;
@@ -8539,6 +8616,7 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
             pre_fan_enabled = true;
 
         double path_length = 0.;
+        bool   in_weld_var = false;
         for (size_t i = 1; i < new_points.size(); i++) {
             std::string           tempDescription     = description;
             const ProcessedPoint& processed_point     = new_points[i];
@@ -8562,6 +8640,19 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
                 continue;
             path_length += line_length;
             double new_speed = pre_processed_point.speed * 60.0;
+            bool   seg_weld  = false;
+            if (check_weld) {
+                const Point mid((pre_processed_point.p.x() + processed_point.p.x()) / 2,
+                                (pre_processed_point.p.y() + processed_point.p.y()) / 2);
+                seg_weld = is_point_in_weld_zone(mid);
+                if (seg_weld)
+                    new_speed = std::min(new_speed, F * weld_speed_scale);
+                if (seg_weld != in_weld_var) {
+                    in_weld_var = seg_weld;
+                    if (m_enable_cooling_markers)
+                        gcode += in_weld_var ? ";_INTERLOCK_WELD_FAN_START\n" : ";_INTERLOCK_WELD_FAN_END\n";
+                }
+            }
 
             if ((std::abs(last_set_speed - new_speed) > EPSILON) || (std::abs(_mm3_per_mm - m_last_mm3_mm) > EPSILON)) {
                 // ORCA: Adaptive PA code segment when adjusting PA within the same feature
@@ -8611,7 +8702,7 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
                 gcode += m_writer.set_speed(F, "", comment);
                 last_set_speed = F;
             }
-            auto dE = e_per_mm * line_length;
+            auto dE = e_per_mm * line_length * (seg_weld ? weld_flow_scale : 1.0);
             if (_needSAFC(path)) {
                 auto oldE = dE;
                 dE        = m_small_area_infill_flow_compensator->modify_flow(line_length, dE, path.role());
@@ -8632,6 +8723,8 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
 
             prev = p;
         }
+        if (in_weld_var && m_enable_cooling_markers)
+            gcode += ";_INTERLOCK_WELD_FAN_END\n";
     }
     if (m_enable_cooling_markers) {
         gcode += ";_EXTRUDE_END\n";

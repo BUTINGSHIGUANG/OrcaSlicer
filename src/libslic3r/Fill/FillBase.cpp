@@ -1591,6 +1591,43 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
 
     BoundaryInfillGraph graph = create_boundary_infill_graph(infill_ordered, boundary_src, bbox, spacing);
 
+    std::vector<BoundingBox> no_anchor_bbs;
+    if (params.no_anchor_zones != nullptr && ! params.no_anchor_zones->empty()) {
+        no_anchor_bbs.reserve(params.no_anchor_zones->size());
+        for (const ExPolygon &ex : *params.no_anchor_zones)
+            no_anchor_bbs.emplace_back(get_extents(ex));
+    }
+    auto point_in_no_anchor = [&params, &no_anchor_bbs](const Point &pt) -> bool {
+        if (no_anchor_bbs.empty())
+            return false;
+        for (size_t i = 0; i < no_anchor_bbs.size(); ++i)
+            if (no_anchor_bbs[i].contains(pt) && (*params.no_anchor_zones)[i].contains(pt))
+                return true;
+        return false;
+    };
+    auto arc_hits_no_anchor = [&point_in_no_anchor](const Points &contour, size_t idx_start, size_t idx_end) -> bool {
+        if (contour.empty())
+            return false;
+        const size_t n = contour.size();
+        size_t steps = (idx_end >= idx_start) ? (idx_end - idx_start) : (n - idx_start + idx_end);
+        const size_t stride = std::max<size_t>(1, steps / 6);
+        for (size_t s = 0; s <= steps; s += stride) {
+            if (point_in_no_anchor(contour[(idx_start + s) % n]))
+                return true;
+        }
+        return point_in_no_anchor(contour[idx_end % n]);
+    };
+    if (! no_anchor_bbs.empty()) {
+        for (ContourIntersectionPoint &cp : graph.map_infill_end_point_to_boundary) {
+            if (cp.contour_idx != boundary_idx_unconnected &&
+                point_in_no_anchor(graph.boundary[cp.contour_idx][cp.point_idx])) {
+                cp.consumed = true;
+                cp.trim_prev(0);
+                cp.trim_next(0);
+            }
+        }
+    }
+
     std::vector<size_t> merged_with(infill_ordered.size());
     std::iota(merged_with.begin(), merged_with.end(), 0);
 
@@ -1709,6 +1746,8 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
             const Points             &contour        = graph.boundary[cp1->contour_idx];
             const std::vector<double> &contour_params = graph.boundary_params[cp1->contour_idx];
             if (polyline_idx1 != polyline_idx2) {
+                if (! no_anchor_bbs.empty() && arc_hits_no_anchor(contour, cp1->point_idx, cp2->point_idx))
+                    continue;
                 Polyline &polyline1 = infill_ordered[polyline_idx1];
                 Polyline &polyline2 = infill_ordered[polyline_idx2];
                 if (arc.arc_length < anchor_length_max) {
@@ -1765,6 +1804,12 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                 if (polyline_idx == polyline_idx2)
                     // Try the other side.
                     continue;
+                if (! no_anchor_bbs.empty()) {
+                    const size_t s_idx = reversed ? cp2->point_idx : contour_point.point_idx;
+                    const size_t e_idx = reversed ? contour_point.point_idx : cp2->point_idx;
+                    if (arc_hits_no_anchor(contour, s_idx, e_idx))
+                        continue;
+                }
                 // Not closing a loop.
                 if (contour[contour_point.point_idx] == polyline.points.front())
                     polyline.reverse();

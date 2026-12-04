@@ -3623,7 +3623,7 @@ void PrintConfigDef::init_fff_params()
     def->min      = 0;
     def->max      = 5;
     def->category = L("Strength");
-    def->set_default_value(new ConfigOptionFloat(0.2));
+    def->set_default_value(new ConfigOptionFloat(0.5));
 
     def           = this->add("layer_interlocking_extension", coFloat);
     def->label    = L("Tongue extension");
@@ -3632,7 +3632,7 @@ void PrintConfigDef::init_fff_params()
     def->min      = 0.01;
     def->max      = 20;
     def->category = L("Strength");
-    def->set_default_value(new ConfigOptionFloat(1.0));
+    def->set_default_value(new ConfigOptionFloat(2.5));
 
     def           = this->add("layer_interlocking_layer_count", coInt);
     def->label    = L("Layers per side");
@@ -3641,6 +3641,44 @@ void PrintConfigDef::init_fff_params()
     def->max      = 100;
     def->category = L("Strength");
     def->set_default_value(new ConfigOptionInt(1));
+
+    def           = this->add("layer_interlocking_preserve_softness", coBool);
+    def->label    = L("Preserve TPU softness (iso-stiffness)");
+    def->tooltip  = L("Keep flexible material softness across narrow and asymmetric seams using hollow single-loop anchors, slot wall suppression, and sparse Z-periodic ribs.");
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def           = this->add("layer_interlocking_narrow_cadence", coInt);
+    def->label    = L("Narrow wall Z cadence");
+    def->tooltip  = L("Number of layers per full cycle for narrow thin-wall interlocking (e.g. 4 = A rib, buffer, B rib, buffer).");
+    def->min      = 2;
+    def->max      = 12;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionInt(4));
+
+    def           = this->add("layer_interlocking_weld_boost", coBool);
+    def->label    = L("TPU interface thermal weld boost");
+    def->tooltip  = L("Modulate print speed, cooling fan, and flow rate locally around elastomer interlocking seams to improve polymer welding.");
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def           = this->add("layer_interlocking_weld_speed_pct", coPercent);
+    def->label    = L("Interface weld speed");
+    def->tooltip  = L("Print speed percentage applied inside the interface thermal weld zone.");
+    def->sidetext = "%";
+    def->min      = 10;
+    def->max      = 100;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionPercent(50));
+
+    def           = this->add("layer_interlocking_weld_flow_pct", coPercent);
+    def->label    = L("Interface weld flow");
+    def->tooltip  = L("Extrusion flow percentage applied inside the interface thermal weld zone.");
+    def->sidetext = "%";
+    def->min      = 95;
+    def->max      = 120;
+    def->category = L("Strength");
+    def->set_default_value(new ConfigOptionPercent(104));
 
     def           = this->add("layer_interlocking_participate", coBool);
     def->label    = L("Participate in contact face interlocking");

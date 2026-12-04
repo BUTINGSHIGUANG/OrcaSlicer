@@ -755,8 +755,15 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "layer_interlocking_distance"
             || opt_key == "layer_interlocking_extension"
             || opt_key == "layer_interlocking_layer_count"
+            || opt_key == "layer_interlocking_preserve_softness"
+            || opt_key == "layer_interlocking_narrow_cadence"
+            || opt_key == "layer_interlocking_weld_boost"
             || opt_key == "layer_interlocking_participate") {
             osteps.emplace_back(posSlice);
+        } else if (
+               opt_key == "layer_interlocking_weld_speed_pct"
+            || opt_key == "layer_interlocking_weld_flow_pct") {
+            steps.emplace_back(psGCodeExport);
         } else if (
                opt_key == "print_sequence"
             || opt_key == "filament_type"

@@ -81,63 +81,208 @@ unsigned int effective_infill_filament_id(const Layer &layer, const PrintRegionC
                                        object);
 }
 
-// Remove the portions of perimeter loops / gap fill paths that fall into the interlocking wall gap.
-// The loops become open paths at the gap, so the tongue's infill is not enclosed by a wall.
-size_t clip_interlocking_walls(ExtrusionEntityCollection &entities, const Polygons &clip)
+bool entity_is_outer_wall(const ExtrusionEntity *entity)
 {
-    size_t clipped = 0;
-    ExtrusionEntityCollection out;
-    out.entities.reserve(entities.entities.size());
-    for (ExtrusionEntity *entity : entities.entities) {
-        if (ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
-            // The perimeter generator groups the walls of an island into nested collections.
-            clipped += clip_interlocking_walls(*collection, clip);
-            if (collection->empty())
-                delete collection;
+    if (entity->inset_idx == 0)
+        return true;
+    if (entity->inset_idx > 0)
+        return false;
+    return entity->role() == erExternalPerimeter;
+}
+
+bool paths_can_coalesce(const ExtrusionPath &a, const ExtrusionPath &b)
+{
+    return a.role() == b.role() &&
+           a.inset_idx == b.inset_idx &&
+           std::abs(a.width - b.width) < 1e-4f &&
+           std::abs(a.height - b.height) < 1e-4f &&
+           std::abs(a.mm3_per_mm - b.mm3_per_mm) < 1e-5;
+}
+
+// Keep only the portions of `entities` inside `outer_keep` (for Wall 0) or `inner_keep`
+// (for Wall 1..W-1 and thin fills), preserving path order, subpath attributes, and loop
+// continuity across the seam wrap-around point.
+void partition_silhouette_extrusions(const ExtrusionEntityCollection &src,
+                                     const ExPolygons                &outer_keep,
+                                     const BoundingBox               &outer_bb,
+                                     const ExPolygons                &inner_keep,
+                                     const BoundingBox               &inner_bb,
+                                     bool                             use_inner_for_all,
+                                     ExtrusionEntityCollection       &dst)
+{
+    const double min_piece_len = scale_(0.15);
+    const double no_clip_tol   = scale_(0.02);
+
+    auto same_point_approx = [](const Point &a, const Point &b) -> bool {
+        return std::abs(a.x() - b.x()) <= 4 && std::abs(a.y() - b.y()) <= 4;
+    };
+
+    auto clip_subpaths = [&](const ExtrusionPaths &subpaths,
+                             int                   fallback_inset,
+                             const ExPolygons     &keep_polys,
+                             const BoundingBox    &keep_bb,
+                             ExtrusionEntitiesPtr &out_entities) -> int {
+        // Returns: 0 = completely outside (drop), 1 = completely inside (keep intact), 2 = clipped
+        if (keep_polys.empty() || ! keep_bb.defined)
+            return 0;
+
+        double total_len = 0.;
+        double kept_len  = 0.;
+        std::vector<ExtrusionPath> pieces_out;
+        for (const ExtrusionPath &sub : subpaths) {
+            if (sub.polyline.points.size() < 2)
+                continue;
+            const double sub_len = sub.polyline.length();
+            total_len += sub_len;
+            if (! get_extents(sub.polyline).overlap(keep_bb))
+                continue;
+
+            Polylines kept_pls = intersection_pl(Polylines { sub.polyline }, keep_polys);
+            for (const Polyline &pl : kept_pls) {
+                if (pl.points.size() < 2)
+                    continue;
+                kept_len += pl.length();
+                ExtrusionPath piece(pl, sub);
+                if (piece.inset_idx < 0 && fallback_inset >= 0)
+                    piece.inset_idx = fallback_inset;
+                pieces_out.emplace_back(std::move(piece));
+            }
+        }
+        if (total_len <= 0. || kept_len <= min_piece_len || pieces_out.empty())
+            return 0;
+        if (kept_len >= total_len - no_clip_tol)
+            return 1;
+
+        std::vector<ExtrusionPaths> chains;
+        for (ExtrusionPath &seg : pieces_out) {
+            if (! chains.empty() && same_point_approx(chains.back().back().last_point(), seg.first_point())) {
+                seg.polyline.points.front() = chains.back().back().last_point();
+                chains.back().emplace_back(std::move(seg));
+            } else {
+                chains.emplace_back();
+                chains.back().emplace_back(std::move(seg));
+            }
+        }
+        if (chains.size() >= 2 && same_point_approx(chains.back().back().last_point(), chains.front().front().first_point())) {
+            chains.front().front().polyline.points.front() = chains.back().back().last_point();
+            ExtrusionPaths merged = std::move(chains.back());
+            chains.pop_back();
+            merged.insert(merged.end(), std::make_move_iterator(chains.front().begin()), std::make_move_iterator(chains.front().end()));
+            chains.front() = std::move(merged);
+        }
+
+        for (ExtrusionPaths &chain : chains) {
+            double chain_len = 0.;
+            for (const ExtrusionPath &p : chain)
+                chain_len += p.polyline.length();
+            if (chain_len <= min_piece_len)
+                continue;
+
+            // Coalesce consecutive subpaths with identical extrusion attributes (removes loop seam split).
+            ExtrusionPaths coalesced;
+            coalesced.reserve(chain.size());
+            for (ExtrusionPath &p : chain) {
+                if (! coalesced.empty() && paths_can_coalesce(coalesced.back(), p) &&
+                    same_point_approx(coalesced.back().last_point(), p.first_point())) {
+                    if (p.polyline.points.size() > 1)
+                        coalesced.back().polyline.points.insert(
+                            coalesced.back().polyline.points.end(),
+                            p.polyline.points.begin() + 1, p.polyline.points.end());
+                } else {
+                    coalesced.emplace_back(std::move(p));
+                }
+            }
+            if (coalesced.empty())
+                continue;
+            if (coalesced.size() == 1) {
+                out_entities.push_back(new ExtrusionPath(std::move(coalesced.front())));
+            } else {
+                ExtrusionMultiPath *mp = new ExtrusionMultiPath(std::move(coalesced));
+                if (mp->inset_idx < 0 && fallback_inset >= 0)
+                    mp->inset_idx = fallback_inset;
+                out_entities.push_back(mp);
+            }
+        }
+        return 2;
+    };
+
+    for (const ExtrusionEntity *entity : src.entities) {
+        if (const ExtrusionEntityCollection *sub_coll = dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
+            auto *child = new ExtrusionEntityCollection();
+            child->no_sort = sub_coll->no_sort;
+            partition_silhouette_extrusions(*sub_coll, outer_keep, outer_bb, inner_keep, inner_bb, use_inner_for_all, *child);
+            if (child->empty())
+                delete child;
             else
-                out.entities.push_back(collection);
-        } else if (ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entity)) {
-            if (loop->paths.empty()) {
-                delete loop;
+                dst.entities.push_back(child);
+            continue;
+        }
+
+        const bool is_outer         = ! use_inner_for_all && entity_is_outer_wall(entity);
+        const ExPolygons  &keep_ex  = is_outer ? outer_keep : inner_keep;
+        const BoundingBox &keep_bb  = is_outer ? outer_bb   : inner_bb;
+
+        if (const ExtrusionLoop *loop = dynamic_cast<const ExtrusionLoop *>(entity)) {
+            if (loop->paths.empty() || loop->polygon().points.size() < 2)
                 continue;
-            }
-            Polyline loop_line(loop->polygon().points);
-            if (loop_line.points.size() < 2) {
-                delete loop;
+            if (! get_extents(loop->polygon()).overlap(keep_bb))
                 continue;
-            }
-            loop_line.points.emplace_back(loop_line.points.front());
-            const double loop_length = loop_line.length();
-            Polylines    pieces      = diff_pl(loop_line, clip);
-            double       kept_length = 0.;
-            for (const Polyline &piece : pieces)
-                kept_length += piece.length();
-            if (kept_length >= loop_length - scale_(0.02)) {
-                // Nothing was clipped; keep the original closed loop.
-                out.entities.push_back(entity);
+            ExtrusionEntitiesPtr replacement;
+            const int status = clip_subpaths(loop->paths, loop->inset_idx, keep_ex, keep_bb, replacement);
+            if (status == 1)
+                dst.entities.push_back(loop->clone());
+            else if (status == 2 && ! replacement.empty())
+                dst.append(std::move(replacement));
+        } else if (const ExtrusionMultiPath *mp = dynamic_cast<const ExtrusionMultiPath *>(entity)) {
+            if (mp->paths.empty())
                 continue;
-            }
-            for (const Polyline &piece : pieces)
-                if (piece.points.size() >= 2 && piece.length() > scale_(0.05))
-                    out.entities.push_back(new ExtrusionPath(piece, loop->paths.front()));
-            delete loop;
-            ++clipped;
-        } else if (ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entity)) {
-            Polylines pieces = diff_pl(path->polyline, clip);
-            if (pieces.size() == 1 && pieces.front().points.size() == path->polyline.points.size()) {
-                out.entities.push_back(entity);
+            ExtrusionEntitiesPtr replacement;
+            const int status = clip_subpaths(mp->paths, mp->inset_idx, keep_ex, keep_bb, replacement);
+            if (status == 1)
+                dst.entities.push_back(mp->clone());
+            else if (status == 2 && ! replacement.empty())
+                dst.append(std::move(replacement));
+        } else if (const ExtrusionPath *path = dynamic_cast<const ExtrusionPath *>(entity)) {
+            if (path->polyline.points.size() < 2 || ! get_extents(path->polyline).overlap(keep_bb))
                 continue;
+            const double orig_len = path->polyline.length();
+            if (orig_len <= min_piece_len || keep_ex.empty())
+                continue;
+            Polylines pls = intersection_pl(Polylines { path->polyline }, keep_ex);
+            double kept_len = 0.;
+            for (const Polyline &pl : pls)
+                if (pl.points.size() >= 2)
+                    kept_len += pl.length();
+            if (kept_len <= min_piece_len)
+                continue;
+            if (kept_len >= orig_len - no_clip_tol) {
+                dst.entities.push_back(path->clone());
+            } else {
+                for (const Polyline &pl : pls)
+                    if (pl.points.size() >= 2 && pl.length() > min_piece_len)
+                        dst.entities.push_back(new ExtrusionPath(pl, *path));
             }
-            for (const Polyline &piece : pieces)
-                if (piece.points.size() >= 2 && piece.length() > scale_(0.05))
-                    out.entities.push_back(new ExtrusionPath(piece, *path));
-            delete path;
-            ++clipped;
-        } else
-            out.entities.push_back(entity);
+        }
     }
-    entities = std::move(out);
-    return clipped;
+}
+
+bool cluster_perimeter_config_compatible(const PrintRegionConfig &a, const PrintRegionConfig &b)
+{
+    return a.wall_loops                      == b.wall_loops &&
+           a.wall_sequence                   == b.wall_sequence &&
+           a.alternate_extra_wall            == b.alternate_extra_wall &&
+           a.only_one_wall_top               == b.only_one_wall_top &&
+           a.only_one_wall_first_layer       == b.only_one_wall_first_layer &&
+           a.is_infill_first                 == b.is_infill_first &&
+           a.detect_thin_wall                == b.detect_thin_wall &&
+           a.detect_overhang_wall            == b.detect_overhang_wall &&
+           a.precise_outer_wall              == b.precise_outer_wall &&
+           a.fuzzy_skin                      == b.fuzzy_skin &&
+           a.filter_out_gap_fill.value       == b.filter_out_gap_fill.value &&
+           a.opt_serialize("inner_wall_line_width") == b.opt_serialize("inner_wall_line_width") &&
+           a.opt_serialize("outer_wall_line_width") == b.opt_serialize("outer_wall_line_width") &&
+           a.infill_wall_overlap             == b.infill_wall_overlap &&
+           a.top_bottom_infill_wall_overlap  == b.top_bottom_infill_wall_overlap;
 }
 
 } // namespace
@@ -256,6 +401,9 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         (this->layer()->id() >= size_t(region_config.bottom_shell_layers.value) &&
          this->layer()->print_z >= region_config.bottom_shell_thickness - EPSILON);
 
+    const int region_id = this->region().print_object_region_id();
+    const LayerInterlockingDelta &delta = this->layer()->layer_interlocking;
+
     PerimeterGenerator g(
         // input:
         &slices,
@@ -267,7 +415,6 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         &this->layer()->object()->config(),
         &print_config,
         spiral_mode,
-        
         // output:
         &this->perimeters,
         &this->thin_fills,
@@ -275,24 +422,16 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         //BBS
         fill_no_overlap
     );
-    
-    // Contact-face interlocking: on the adjoining layers the neighbouring body covers the contact
-    // band, therefore the interlocking corridor counts as extra upper / lower coverage. Without it
-    // the side walls of a tongue would be treated as overhangs / bridges. Only layers that really
-    // change their slices use the corridor, so the shell layers keep their original wall paths.
-    // The corridor-extended slices are cached per layer: surface typing and wall generation ask for
-    // them several times per layer, and union_ex on the big plate polygons is expensive.
-    const bool        interlocked_layer = this->layer()->layer_interlocking.has_geometry();
+
+    const bool        interlocked_layer = delta.has_geometry();
     ExPolygons        lower_slices_pristine;
     ExPolygons        upper_slices_pristine;
     SurfaceCollection upper_slices_same_region_aug;
 
     if (const Layer *lower_layer = this->layer()->lower_layer; lower_layer != nullptr) {
-        // Cummulative sum of polygons over all the regions.
         if (interlocked_layer && lower_layer->layer_interlocking.has_coverage())
             g.lower_slices = &lower_layer->lslices_with_corridor();
         else if (! interlocked_layer && lower_layer->layer_interlocking.has_geometry()) {
-            // Untouched layer (for example a shell layer): use the neighbour as originally sliced.
             lower_slices_pristine = lower_layer->pristine_lslices();
             g.lower_slices        = &lower_slices_pristine;
         } else
@@ -308,11 +447,8 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
             g.upper_slices = &upper_layer->lslices;
     }
 
-    int region_id = this->region().print_object_region_id();
     if (const Layer *upper_layer = this->layer()->upper_layer; upper_layer != nullptr) {
         const SurfaceCollection &upper_same_region = upper_layer->get_region(region_id)->slices;
-        // The perimeter generator only reads this collection when interface shells are enabled, and
-        // building it costs a union per call, so skip it otherwise.
         if (! object_config.interface_shells) {
             g.upper_slices_same_region = &upper_same_region;
         } else if (! interlocked_layer && upper_layer->layer_interlocking.has_geometry()) {
@@ -334,35 +470,200 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         g.process_arachne();
     else
         g.process_classic();
+}
 
-    // Contact-face interlocking: open the walls around the tongue so its infill continues into
-    // both bodies' infill, and add the freed band back as fill. Wide tongues have their own
-    // perimeters removed; narrow tongues keep them and only the receiver's cut is opened.
-    Polygons   wall_gap_polygons;
-    ExPolygons sparse_bands;
-    ExPolygons solid_bands;
-    for (const LayerRegion *region : compatible_regions) {
-        const int region_index = region->region().print_object_region_id();
-        for (const LayerInterlockingDelta::Addition &addition : this->layer()->layer_interlocking.additions)
-            if (addition.region_index == region_index) {
-                polygons_append(wall_gap_polygons, to_polygons(addition.wall_gap));
-                expolygons_append(sparse_bands, addition.fill_band);
-            }
-        for (const LayerInterlockingDelta::Removal &removal : this->layer()->layer_interlocking.removals)
-            if (removal.region_index == region_index) {
-                polygons_append(wall_gap_polygons, to_polygons(removal.wall_gap));
-                expolygons_append(removal.wide ? sparse_bands : solid_bands, removal.fill_band);
-            }
+void LayerRegion::make_perimeters_for_silhouette_cluster(Layer &layer, const std::vector<int> &region_indices)
+{
+    if (region_indices.empty())
+        return;
+
+    LayerInterlockingDelta &delta         = layer.layer_interlocking;
+    const PrintObject      &object        = *layer.object();
+    const PrintConfig      &print_config  = object.print()->config();
+    const PrintObjectConfig &object_config = object.config();
+
+    std::vector<int> valid_regions;
+    valid_regions.reserve(region_indices.size());
+    for (int r_idx : region_indices) {
+        if (r_idx < 0 || size_t(r_idx) >= layer.regions().size())
+            continue;
+        LayerInterlockingDelta::SilhouettePartition *part = delta.find_partition_mut(r_idx);
+        if (part == nullptr)
+            continue;
+        LayerRegion *layerm = layer.regions()[size_t(r_idx)];
+        layerm->perimeters.clear();
+        layerm->fills.clear();
+        layerm->thin_fills.clear();
+        layerm->fill_surfaces.surfaces.clear();
+        layerm->fill_expolygons.clear();
+        layerm->fill_no_overlap_expolygons.clear();
+
+        if (! part->non_contact_slices.empty()) {
+            SurfaceCollection nc_col;
+            nc_col.set(part->non_contact_slices, stInternal);
+            layerm->make_perimeters(nc_col, { layerm }, &layerm->fill_surfaces, &layerm->fill_no_overlap_expolygons);
+        }
+        if (! part->combined_silhouette.empty())
+            valid_regions.push_back(r_idx);
+        else
+            layerm->fill_expolygons = to_expolygons(layerm->fill_surfaces.surfaces);
     }
-    if (! wall_gap_polygons.empty()) {
-        clip_interlocking_walls(this->perimeters, wall_gap_polygons);
-        clip_interlocking_walls(this->thin_fills, wall_gap_polygons);
+    if (valid_regions.empty())
+        return;
+
+    // Partition valid_regions by compatible perimeter generation config so homogeneous
+    // multi-color parts run PerimeterGenerator strictly ONCE on combined_silhouette.
+    std::vector<std::vector<int>> sub_groups;
+    for (int r_idx : valid_regions) {
+        const PrintRegionConfig &rc = layer.regions()[size_t(r_idx)]->region().config();
+        bool placed = false;
+        for (std::vector<int> &grp : sub_groups) {
+            if (cluster_perimeter_config_compatible(rc, layer.regions()[size_t(grp.front())]->region().config())) {
+                grp.push_back(r_idx);
+                placed = true;
+                break;
+            }
+        }
+        if (! placed)
+            sub_groups.push_back({ r_idx });
     }
-    if (fill_surfaces != nullptr) {
-        if (! sparse_bands.empty())
-            fill_surfaces->append(sparse_bands, stInternal);
-        if (! solid_bands.empty())
-            fill_surfaces->append(solid_bands, stInternalSolid);
+
+    const ExPolygons *cluster_lower = nullptr;
+    if (const Layer *lower_layer = layer.lower_layer; lower_layer != nullptr)
+        cluster_lower = lower_layer->layer_interlocking.has_coverage() ?
+            &lower_layer->lslices_with_corridor() : &lower_layer->lslices;
+    const ExPolygons *cluster_upper = nullptr;
+    if (const Layer *upper_layer = layer.upper_layer; upper_layer != nullptr)
+        cluster_upper = upper_layer->layer_interlocking.has_coverage() ?
+            &upper_layer->lslices_with_corridor() : &upper_layer->lslices;
+
+    for (const std::vector<int> &grp : sub_groups) {
+        LayerRegion *rep = layer.regions()[size_t(grp.front())];
+        const LayerInterlockingDelta::SilhouettePartition *rep_part = delta.find_partition(grp.front());
+        if (rep_part == nullptr || rep_part->combined_silhouette.empty())
+            continue;
+
+        const PrintRegionConfig &region_config = rep->region().config();
+        PrintRegionConfig        perimeter_config = region_config;
+        perimeter_config.wall_filament.value = int(effective_layer_filament_id(layer, unsigned(std::max(0, region_config.wall_filament.value))));
+        perimeter_config.sparse_infill_filament.value = int(effective_layer_filament_id(layer, unsigned(std::max(0, region_config.sparse_infill_filament.value))));
+        perimeter_config.solid_infill_filament.value = int(effective_layer_filament_id(layer, unsigned(std::max(0, region_config.solid_infill_filament.value))));
+
+        const bool spiral_mode = print_config.spiral_mode &&
+            (layer.id() >= size_t(region_config.bottom_shell_layers.value) &&
+             layer.print_z >= region_config.bottom_shell_thickness - EPSILON);
+
+        SurfaceCollection u_col;
+        u_col.set(rep_part->combined_silhouette, stInternal);
+        LayerRegionPtrs compat_one { rep };
+        ExtrusionEntityCollection u_perimeters;
+        ExtrusionEntityCollection u_thin_fills;
+        SurfaceCollection         u_fill_surfaces;
+        ExPolygons                u_fill_no_overlap;
+
+        PerimeterGenerator g(
+            &u_col,
+            &compat_one,
+            layer.height,
+            layer.slice_z,
+            rep->flow(frPerimeter),
+            &perimeter_config,
+            &object_config,
+            &print_config,
+            spiral_mode,
+            &u_perimeters,
+            &u_thin_fills,
+            &u_fill_surfaces,
+            &u_fill_no_overlap
+        );
+        g.lower_slices       = cluster_lower;
+        g.upper_slices       = cluster_upper;
+        SurfaceCollection upper_same_corridor;
+        if (const Layer *upper_layer = layer.upper_layer; upper_layer != nullptr) {
+            if (! object_config.interface_shells) {
+                g.upper_slices_same_region = &upper_layer->regions()[size_t(grp.front())]->slices;
+            } else {
+                upper_same_corridor.set(upper_layer->regions()[size_t(grp.front())]->slices_with_corridor(), stInternal);
+                g.upper_slices_same_region = &upper_same_corridor;
+            }
+        }
+        g.layer_id           = int(layer.id());
+        g.ext_perimeter_flow = rep->flow(frExternalPerimeter);
+        g.overhang_flow      = rep->bridging_flow(frPerimeter, object_config.thick_bridges);
+        g.solid_infill_flow  = rep->flow(frSolidInfill);
+
+        if (object_config.wall_generator.value == PerimeterGeneratorType::Arachne && ! spiral_mode)
+            g.process_arachne();
+        else
+            g.process_classic();
+
+        const ExPolygons u_fill_cavity = to_expolygons(u_fill_surfaces.surfaces);
+        const ExPolygons u_inner       = u_fill_cavity.empty() ? ExPolygons{} : offset_ex(u_fill_cavity, -float(scale_(0.15)));
+
+        for (int r_idx : grp) {
+            LayerRegion *layerm = layer.regions()[size_t(r_idx)];
+            LayerInterlockingDelta::SilhouettePartition *part = delta.find_partition_mut(r_idx);
+            if (part == nullptr)
+                continue;
+
+            const BoundingBox outer_bb = part->outer_clip_domain.empty() ? BoundingBox() : get_extents(part->outer_clip_domain);
+            const BoundingBox inner_bb = part->inner_clip_domain.empty() ? BoundingBox() : get_extents(part->inner_clip_domain);
+
+            ExtrusionEntityCollection part_perimeters;
+            part_perimeters.no_sort = u_perimeters.no_sort;
+            partition_silhouette_extrusions(
+                u_perimeters, part->outer_clip_domain, outer_bb,
+                part->inner_clip_domain, inner_bb, false, part_perimeters);
+            layerm->perimeters.append(std::move(part_perimeters.entities));
+
+            if (! u_thin_fills.entities.empty()) {
+                ExtrusionEntityCollection part_thin;
+                part_thin.no_sort = u_thin_fills.no_sort;
+                partition_silhouette_extrusions(
+                    u_thin_fills, part->inner_clip_domain, inner_bb,
+                    part->inner_clip_domain, inner_bb, true, part_thin);
+                layerm->thin_fills.append(std::move(part_thin.entities));
+            }
+
+            if (! part->fill_domain.empty()) {
+                for (size_t st = 0; st < size_t(stCount); ++st) {
+                    SurfacesPtr by_st;
+                    for (Surface &s : u_fill_surfaces.surfaces)
+                        if (s.surface_type == SurfaceType(st))
+                            by_st.push_back(&s);
+                    if (! by_st.empty()) {
+                        ExPolygons clipped = intersection_ex(by_st, part->fill_domain);
+                        if (! clipped.empty())
+                            layerm->fill_surfaces.append(std::move(clipped), SurfaceType(st));
+                    }
+                }
+                if (! u_fill_no_overlap.empty()) {
+                    ExPolygons clipped_no = intersection_ex(u_fill_no_overlap, part->fill_domain);
+                    expolygons_append(layerm->fill_no_overlap_expolygons, std::move(clipped_no));
+                }
+            }
+            layerm->fill_expolygons = to_expolygons(layerm->fill_surfaces.surfaces);
+
+            part->u_fill_cavity = u_fill_cavity;
+            if (! u_fill_cavity.empty() && ! part->shifted_seam_line.empty()) {
+                const double sparse_w = std::max(0.40, double(layerm->flow(frInfill).width()));
+                const double solid_w  = std::max(0.40, double(layerm->flow(frSolidInfill).width()));
+                const coord_t r_sparse = coord_t(scale_(0.5 * sparse_w + 0.28));
+                const coord_t r_solid  = coord_t(scale_(0.5 * solid_w + 0.10));
+
+                const ExPolygons other_fill = diff_ex(u_fill_cavity, part->fill_domain);
+                if (! other_fill.empty()) {
+                    part->fill_overlap_sparse = intersection_ex(offset_ex(part->shifted_seam_line, float(r_sparse)), other_fill);
+                    part->fill_overlap_solid  = intersection_ex(offset_ex(part->shifted_seam_line, float(r_solid)), other_fill);
+                }
+                if (! u_inner.empty()) {
+                    ExPolygons na = intersection_ex(
+                        offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.30)))),
+                        u_inner);
+                    expolygons_append(delta.no_anchor_zones, std::move(na));
+                }
+            }
+        }
     }
 }
 
@@ -791,9 +1092,23 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
     if (!this->layer()->object()->print()->config().spiral_mode && this->region().config().sparse_infill_density.value > 0) {
         // scaling an area requires two calls!
         double min_area = scale_(scale_(this->region().config().minimum_sparse_infill_area.value));
+        const LayerInterlockingDelta::SilhouettePartition *part =
+            this->layer()->object()->print()->config().layer_interlocking_preserve_softness.value ?
+            this->layer()->layer_interlocking.find_partition(this->region().print_object_region_id()) :
+            nullptr;
+        const bool guard_cluster_sparse = (part != nullptr && part->combined_area_scaled2 > min_area);
+        BoundingBox part_bb;
+        if (guard_cluster_sparse)
+            part_bb = get_extents(part->combined_silhouette);
+
         ExPolygons small_regions{};
-        expansion_zones[1].expolygons.erase(std::remove_if(expansion_zones[1].expolygons.begin(), expansion_zones[1].expolygons.end(), [min_area, &small_regions](ExPolygon& ex_polygon) {
+        expansion_zones[1].expolygons.erase(std::remove_if(expansion_zones[1].expolygons.begin(), expansion_zones[1].expolygons.end(), [&](ExPolygon& ex_polygon) {
             if (ex_polygon.area() <= min_area) {
+                // Keep partitioned sparse infill zones inside large flexible clusters sparse
+                // rather than hardening them into 100% solid bricks.
+                if (guard_cluster_sparse && part_bb.overlap(get_extents(ex_polygon)) &&
+                    ! intersection_ex(ex_polygon, part->combined_silhouette).empty())
+                    return false;
                 small_regions.push_back(ex_polygon);
                 return true;
             }

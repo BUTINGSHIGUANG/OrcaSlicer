@@ -127,6 +127,12 @@ set(lisbslic3r_sources
     FaceDetector.hpp
     Feature/FuzzySkin/FuzzySkin.cpp
     Feature/FuzzySkin/FuzzySkin.hpp
+    Feature/LayerInterlocking/CanonicalTierPlanner.cpp
+    Feature/LayerInterlocking/CanonicalTierPlanner.hpp
+    Feature/LayerInterlocking/ContactColumnTracker.cpp
+    Feature/LayerInterlocking/ContactColumnTracker.hpp
+    Feature/LayerInterlocking/ContactField.cpp
+    Feature/LayerInterlocking/ContactField.hpp
     Feature/LayerInterlocking/LayerInterlocking.cpp
     Feature/LayerInterlocking/LayerInterlocking.hpp
     Feature/Interlocking/InterlockingGenerator.cpp

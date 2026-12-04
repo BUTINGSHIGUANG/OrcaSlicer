@@ -71,6 +71,9 @@ struct CoolingLine
         // ORCA: Add support for ironing fan speed control
         TYPE_IRONING_FAN_START         = 1 << 19,
         TYPE_IRONING_FAN_END           = 1 << 20,
+        // Snapmaker: TPU interlocking thermal weld local fan reduction
+        TYPE_INTERLOCK_WELD_FAN_START  = 1 << 21,
+        TYPE_INTERLOCK_WELD_FAN_END    = 1 << 22,
     };
 
     CoolingLine(unsigned int type, size_t  line_start, size_t  line_end) :
@@ -529,6 +532,10 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             line.type = CoolingLine::TYPE_IRONING_FAN_START;
         } else if (boost::starts_with(sline, ";_IRONING_FAN_END")) { // ORCA: Add support for ironing fan speed control
             line.type = CoolingLine::TYPE_IRONING_FAN_END;
+        } else if (boost::starts_with(sline, ";_INTERLOCK_WELD_FAN_START")) {
+            line.type = CoolingLine::TYPE_INTERLOCK_WELD_FAN_START;
+        } else if (boost::starts_with(sline, ";_INTERLOCK_WELD_FAN_END")) {
+            line.type = CoolingLine::TYPE_INTERLOCK_WELD_FAN_END;
         } else if (boost::starts_with(sline, "G4 ")) {
             // Parse the wait time.
             line.type = CoolingLine::TYPE_G4;
@@ -824,6 +831,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
                                                                {CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START, false}, // ORCA: Add support for separate internal bridge fan speed control
                                                                {CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START, false},
                                                                {CoolingLine::TYPE_IRONING_FAN_START, false}, // ORCA: Add support for ironing fan speed control
+                                                               {CoolingLine::TYPE_INTERLOCK_WELD_FAN_START, false},
                                                                {CoolingLine::TYPE_FORCE_RESUME_FAN, false}};
     bool need_set_fan = false;
 
@@ -881,6 +889,14 @@ std::string CoolingBuffer::apply_layer_cooldown(
             if (ironing_fan_control) {
                 fan_speed_change_requests[CoolingLine::TYPE_IRONING_FAN_START] = false;
             }
+            need_set_fan = true;
+        } else if (line->type & CoolingLine::TYPE_INTERLOCK_WELD_FAN_START) {
+            if (! fan_speed_change_requests[CoolingLine::TYPE_INTERLOCK_WELD_FAN_START]) {
+                fan_speed_change_requests[CoolingLine::TYPE_INTERLOCK_WELD_FAN_START] = true;
+                need_set_fan = true;
+            }
+        } else if (line->type & CoolingLine::TYPE_INTERLOCK_WELD_FAN_END && fan_speed_change_requests[CoolingLine::TYPE_INTERLOCK_WELD_FAN_START]) {
+            fan_speed_change_requests[CoolingLine::TYPE_INTERLOCK_WELD_FAN_START] = false;
             need_set_fan = true;
         } else if (line->type & CoolingLine::TYPE_FORCE_RESUME_FAN) {
             // check if any fan speed change request is active
@@ -991,6 +1007,11 @@ std::string CoolingBuffer::apply_layer_cooldown(
             else if (fan_speed_change_requests[CoolingLine::TYPE_IRONING_FAN_START]){
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, ironing_fan_speed);
                 m_current_fan_speed = ironing_fan_speed;
+            }
+            else if (fan_speed_change_requests[CoolingLine::TYPE_INTERLOCK_WELD_FAN_START]) {
+                const int weld_fan = std::min(std::max(0, m_fan_speed), 25);
+                new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, weld_fan);
+                m_current_fan_speed = weld_fan;
             }
             else if(fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] && m_current_fan_speed != -1){
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_current_fan_speed);

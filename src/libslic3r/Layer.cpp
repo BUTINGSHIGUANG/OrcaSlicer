@@ -124,25 +124,48 @@ void Layer::backup_untyped_slices()
 }
 
 // Region slices with the contact-face interlocking overlay applied on top of the pristine raw slices.
+// Root bridging is performed strictly inside a local window around the added tongues so non-contact
+// fine geometry (holes, lattices, sharp corners) stays 100% untouched.
 static void interlocked_region_slices(const Layer &layer, size_t region_index, const LayerRegion &layerm, ExPolygons &out)
 {
-    out = layerm.raw_slices;
-    if (layer.layer_interlocking.empty())
-        return;
-    bool added = false;
-    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
-        if (addition.region_index == int(region_index)) {
-            expolygons_append(out, addition.polygons);
-            added = true;
+    if (const LayerInterlockingDelta::SilhouettePartition *part = layer.layer_interlocking.find_partition(int(region_index));
+        part != nullptr) {
+        out = part->fill_domain;
+        if (! part->non_contact_slices.empty()) {
+            if (out.empty())
+                out = part->non_contact_slices;
+            else {
+                expolygons_append(out, part->non_contact_slices);
+                out = union_ex(out);
+            }
         }
-    // The tongue overlaps the pristine slices; merge them, otherwise the perimeter generator would
-    // see two overlapping islands and build a second wall inside the object. A plain union is not enough
-    // where the two bodies only touch or leave a hairline gap: the tongue meets its owner along a line
-    // and stays separated by a slit a fraction of a micron wide, which cuts it off from the owner's
-    // walls. Growing and shrinking by the root tolerance closes the slit and yields one clean island.
-    if (added) {
-        const float tolerance = float(scale_(INTERLOCKING_ROOT_TOLERANCE));
-        out = offset_ex(offset_ex(out, tolerance), -tolerance);
+        return;
+    }
+
+    out = layerm.raw_slices;
+    if (! layer.layer_interlocking.has_geometry())
+        return;
+
+    ExPolygons added;
+    for (const LayerInterlockingDelta::Addition &addition : layer.layer_interlocking.additions)
+        if (addition.region_index == int(region_index))
+            expolygons_append(added, addition.polygons);
+
+    if (! added.empty()) {
+        const float tolerance   = float(scale_(INTERLOCKING_ROOT_TOLERANCE));
+        const float window_pad  = float(scale_(0.15));
+        ExPolygons  local_win   = offset_ex(added, window_pad);
+        ExPolygons  local_part  = intersection_ex(out, local_win);
+        expolygons_append(local_part, added);
+        ExPolygons  local_bridged = offset_ex(offset_ex(local_part, tolerance), -tolerance);
+        local_bridged = intersection_ex(local_bridged, local_win);
+        if (! local_bridged.empty()) {
+            expolygons_append(out, std::move(local_bridged));
+            out = union_ex(out);
+        } else {
+            expolygons_append(out, added);
+            out = union_ex(out);
+        }
     }
 
     ExPolygons removed;
@@ -230,7 +253,9 @@ void Layer::cache_interlocking_coverage()
 {
     m_lslices_with_corridor.clear();
     m_lslices_with_corridor_valid = false;
-    const LayerInterlockingDelta &delta = this->layer_interlocking;
+    LayerInterlockingDelta &delta = this->layer_interlocking;
+    delta.interface_weld_zones_bbox = delta.interface_weld_zones.empty() ?
+        BoundingBox() : get_extents(delta.interface_weld_zones);
     if (! delta.has_coverage())
         return;
     m_lslices_with_corridor = delta.corridor.empty() ? this->lslices : union_ex(this->lslices, delta.corridor);
@@ -426,9 +451,26 @@ void Layer::make_perimeters()
     
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
+
+    if (! this->layer_interlocking.partitions.empty()) {
+        std::map<int, std::vector<int>> clusters;
+        for (const LayerInterlockingDelta::SilhouettePartition &part : this->layer_interlocking.partitions) {
+            if (part.region_index < 0 || size_t(part.region_index) >= m_regions.size())
+                continue;
+            clusters[part.cluster_id].push_back(part.region_index);
+            done[size_t(part.region_index)] = true;
+        }
+        for (const auto &kv : clusters)
+            LayerRegion::make_perimeters_for_silhouette_cluster(*this, kv.second);
+        if (! this->layer_interlocking.no_anchor_zones.empty())
+            this->layer_interlocking.no_anchor_zones = union_ex(this->layer_interlocking.no_anchor_zones);
+    }
     
     for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm) 
     	if ((*layerm)->slices.empty()) {
+            const size_t region_id = layerm - m_regions.begin();
+            if (done[region_id])
+                continue;
  			(*layerm)->perimeters.clear();
  			(*layerm)->fills.clear();
  			(*layerm)->thin_fills.clear();
@@ -446,8 +488,12 @@ void Layer::make_perimeters()
             (*layerm)->fills.clear();
             (*layerm)->thin_fills.clear();
 	        layerms.push_back(*layerm);
+            const bool this_has_interlock = this->layer_interlocking.has_region_delta(int(region_id));
 	        for (LayerRegionPtrs::const_iterator it = layerm + 1; it != m_regions.end(); ++it)
 	            if (! (*it)->slices.empty()) {
+                    const size_t other_region_id = it - m_regions.begin();
+                    if (this_has_interlock || this->layer_interlocking.has_region_delta(int(other_region_id)))
+                        continue;
 		            LayerRegion* other_layerm = *it;
 		            const PrintRegion &other_region = other_layerm->region();
                     if (is_perimeter_compatible(this_region, other_region))
@@ -456,7 +502,7 @@ void Layer::make_perimeters()
 			 			other_layerm->fills.clear();
 			 			other_layerm->thin_fills.clear();
 		                layerms.push_back(other_layerm);
-		                done[it - m_regions.begin()] = true;
+		                done[other_region_id] = true;
 		            }
 		        }
 	        

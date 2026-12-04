@@ -6,6 +6,7 @@
 
 #include "FillConcentricInternal.hpp"
 #include <libslic3r/ShortestPath.hpp>
+#include <boost/log/trivial.hpp>
 
 namespace Slic3r {
 
@@ -23,7 +24,9 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
         coord_t min_spacing = params.flow.scaled_spacing();
 
         coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
-        Polygons               polygons = to_polygons(expolygon);
+        Polygons               polygons = expolygon.simplify_p(scale_(0.025));
+        if (polygons.empty())
+            continue;
 
         double min_nozzle_diameter = *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
         Arachne::WallToolPathsParams input_params;
@@ -36,7 +39,13 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
 
         Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
 
-        std::vector<Arachne::VariableWidthLines>    loops = wallToolPaths.getToolPaths();
+        std::vector<Arachne::VariableWidthLines>    loops;
+        try {
+            loops = wallToolPaths.getToolPaths();
+        } catch (const Slic3r::OutOfRange &e) {
+            BOOST_LOG_TRIVIAL(warning) << "FillConcentricInternal: skipping degenerate Voronoi polygon: " << e.what();
+            continue;
+        }
         std::vector<const Arachne::ExtrusionLine*> all_extrusions;
         for (Arachne::VariableWidthLines& loop : loops) {
             if (loop.empty())

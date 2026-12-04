@@ -82,6 +82,7 @@ public:
     void    prepare_fill_surfaces();
     //BBS
     void    make_perimeters(const SurfaceCollection &slices, const LayerRegionPtrs &compatible_regions, SurfaceCollection* fill_surfaces, ExPolygons* fill_no_overlap);
+    static void make_perimeters_for_silhouette_cluster(Layer &layer, const std::vector<int> &region_indices);
     void    process_external_surfaces(const Layer *lower_layer, const Polygons *lower_layer_covered);
     double  infill_area_threshold() const;
     // Trim surfaces by trimming polygons. Used by the elephant foot compensation at the 1st layer.
@@ -122,9 +123,19 @@ private:
     const PrintRegion *m_region;
 };
 
-// Distance in mm up to which a tongue counts as rooted on its owner's slice. make_tongue keeps such a tongue
-// and the owner's slices are merged with the same tolerance, so that the two really form one island.
+// Distance in mm up to which a tongue counts as rooted on its owner's slice.
 constexpr double INTERLOCKING_ROOT_TOLERANCE = 0.05;
+
+// Tier classification for V2 adaptive iso-stiffness layer interlocking.
+enum class InterlockingTier : uint8_t
+{
+    None = 0,
+    Tier1Wide,
+    Tier2Asymmetric,
+    Tier3AMediumNarrow,
+    Tier3BNarrow,
+    Tier3CUltraNarrow
+};
 
 // Contact-face interlocking overlay shared by the layers of one plate.
 // The pristine slices stay untouched in LayerRegion::raw_slices; this overlay is applied on top of
@@ -136,21 +147,21 @@ struct LayerInterlockingDelta
     {
         // Index into Layer::m_regions of the region that owns the tongue.
         int       region_index { -1 };
-        // Tongue plus a small rim that lies inside the owner's own solid; it keeps the union with
-        // the owner's slice robust without changing the joined silhouette.
+        // Full tongue plus root rim merged into layerm->slices so surface typing & infill stay aligned.
         ExPolygons polygons;
-        // The part of the tongue inside the receiver. It is disjoint from the owner's slice and is
-        // the region the receiver gives up. Wide tongues use it as their infill area.
+        // The part of the tongue inside the receiver.
         ExPolygons core;
-        // Walls to remove from this region so that the tongue infill is continuous with the
-        // body's infill. Empty for a narrow tongue: its own walls stay and carry the bond.
+        // Core-only addition inside M_core applied in Core Pass (Frozen Outer Shell keeps exterior untouched).
+        ExPolygons core_addition;
+        // Legacy / core wall suppression polygons.
         ExPolygons wall_gap;
-        // Fill added back over the freed band (wide tongues): core plus the band between the
-        // body's infill boundary and the contact face.
+        // Outer shell suppression strictly inside buried seam windows (empty for Tier 3C / free-air edges).
+        ExPolygons outer_wall_suppress;
+        // Inner wall suppression inside core (e.g., Tier 1 seam wall removal).
+        ExPolygons core_wall_suppress;
+        // Fill added back over the freed band (wide / asymmetric sparse fusion).
         ExPolygons fill_band;
-        // Wide contact: the tongue is printed without its own perimeters and carries the region's
-        // sparse infill instead of a solid block. Narrow contact: the tongue keeps its walls and is
-        // printed solid for maximum bond strength.
+        InterlockingTier tier { InterlockingTier::None };
         bool       wide { false };
     };
 
@@ -159,42 +170,127 @@ struct LayerInterlockingDelta
         // Index into Layer::m_regions of the region that gives the area up.
         int       region_index { -1 };
         ExPolygons polygons;
-        // Walls to remove along the cut (always removed: the tongue must reach the receiver's
-        // infill). The short segments near the outer surface are kept for a wide tongue.
+        // Core-only subtraction inside M_core applied in Core Pass.
+        ExPolygons core_removal;
+        // Legacy / core wall suppression polygons.
         ExPolygons wall_gap;
-        // Band on the receiver side of the contact, added back as fill so the receiver's infill
-        // reaches the tongue.
+        // Outer shell suppression strictly inside buried seam windows.
+        ExPolygons outer_wall_suppress;
+        // Inner wall suppression inside core (Tier 1 seam walls & Tier 2/3A/3B slot walls).
+        ExPolygons core_wall_suppress;
+        // Band on the receiver side of the contact, returned as sparse fill so local stiffness stays balanced.
         ExPolygons fill_band;
-        // Wide tongue: the band is sparse like the body's infill. Narrow tongue: the band is
-        // printed solid so the tongue's walls bond to full material, not to a few infill lines.
+        InterlockingTier tier { InterlockingTier::None };
         bool       wide { false };
+    };
+
+    struct SingleRib
+    {
+        int      region_index { -1 };
+        Polyline path;
+        float    width_mm { 0.45f };
+    };
+
+    // V3 Silhouette-Shell & Seam-Free Partitioning:
+    // Each touching compatible cluster on this layer runs PerimeterGenerator once on
+    // `combined_silhouette`, then partitions Wall 0 cleanly along the CAD seam
+    // (`outer_clip_domain`) and Wall 1..W-1 + thin_fills along the shifted seam
+    // (`inner_clip_domain`). Non-touching islands stay 100% untouched in `non_contact_slices`.
+    struct SilhouettePartition
+    {
+        int         region_index { -1 };
+        int         cluster_id { -1 };
+        ExPolygons  combined_silhouette;     // Closed cluster silhouette U_C in object coords
+        ExPolygons  non_contact_slices;      // Islands of this region not touching any neighbor
+        ExPolygons  outer_clip_domain;       // Keep domain for Wall 0 (CAD seam with -0.375*w0)
+        ExPolygons  inner_clip_domain;       // Keep domain for Wall 1..W-1 (shifted seam with -0.25*w1)
+        ExPolygons  fill_domain;             // Exact disjoint shifted domain D_i^(1) in U_C
+        ExPolygons  shifted_seam_line;       // Thin band (+/- 0.08mm) along active shifted seam in U_C
+        bool        has_shared_infill_bbox { false };
+        BoundingBox shared_infill_bbox;      // Cluster bbox in object coords for cross-object alignment
+        double      combined_area_scaled2 { 0.0 };
+
+        // Populated during Layer::make_perimeters() on this layer's thread for post-typing Fill overlap:
+        ExPolygons  u_fill_cavity;           // Combined fill cavity inside U_C
+        ExPolygons  fill_overlap_sparse;     // Sparse grid/gyroid overlap band inside u_fill_cavity
+        ExPolygons  fill_overlap_solid;      // Sub-surface solid infill overlap band inside u_fill_cavity
     };
 
     // Pristine Layer::lslices, stored only when they cannot be reconstructed from the region raw
     // slices (the elephant foot compensation keeps uncompensated slices in lslices).
-    ExPolygons            base_lslices;
-    std::vector<Addition> additions;
+    ExPolygons             base_lslices;
+    std::vector<Addition>  additions;
     // Polygons removed from the receiving regions (and from lslices), per region.
-    std::vector<Removal>  removals;
+    std::vector<Removal>   removals;
+    // Canonical single-filament flex-fingers (Tier 3B) injected into thin_fills.
+    std::vector<SingleRib> single_ribs;
+    // V3 Silhouette partitions per participating region on this layer.
+    std::vector<SilhouettePartition> partitions;
     // Union of the tongues of a whole contact run, in the local coordinates of this object.
-    // The band is material provided by the neighbouring body on the adjoining layers, therefore it
-    // must not be classified as a top / bottom / bridge surface of this object. The mask is also
-    // used by the perimeter generator as extra upper / lower coverage.
-    ExPolygons            corridor;
-    // The tongues of this layer and of the previous one, grown by a wall thickness and kept inside
-    // the joined silhouette (object coordinates). The two directions of the alternation lie on
-    // opposite sides of the seam, so together they are the volume the neighbouring body owns on the
-    // adjoining layers. There the joined body has infill, so the zone backs the infill of this
-    // object like its own infill does. Parts of one object see each other's infill anyway; separate
-    // objects on the plate only through this.
+    ExPolygons             corridor;
+    // Seam coverage shared across adjacent layers in object coordinates.
     std::shared_ptr<const ExPolygons> contact_zone;
+    // Seam band inside combined cavity where Fill::connect_infill skips boundary anchor chains.
+    ExPolygons             no_anchor_zones;
+    // Seam +/- 1.2 mm in object coordinates where G-code applies TPU thermal weld modulation.
+    ExPolygons             interface_weld_zones;
+    BoundingBox            interface_weld_zones_bbox;
 
-    bool empty() const { return additions.empty() && removals.empty() && corridor.empty() && ! contact_zone; }
-    // True when this layer really changes its slices (a corridor alone does not change geometry).
-    bool has_geometry() const { return ! additions.empty() || ! removals.empty(); }
+    const SilhouettePartition* find_partition(int region_index) const
+    {
+        for (const SilhouettePartition &p : partitions)
+            if (p.region_index == region_index)
+                return &p;
+        return nullptr;
+    }
+    SilhouettePartition* find_partition_mut(int region_index)
+    {
+        for (SilhouettePartition &p : partitions)
+            if (p.region_index == region_index)
+                return &p;
+        return nullptr;
+    }
+
+    bool empty() const
+    {
+        return additions.empty() && removals.empty() && single_ribs.empty() && partitions.empty() &&
+               corridor.empty() && ! contact_zone && no_anchor_zones.empty() && interface_weld_zones.empty();
+    }
+    // True when this layer really changes its slices, injects ribs, or applies silhouette partitioning.
+    bool has_geometry() const
+    {
+        return ! additions.empty() || ! removals.empty() || ! single_ribs.empty() || ! partitions.empty();
+    }
     // True when the interlocking overlay carries material of the neighbouring body on this layer.
-    bool has_coverage() const { return ! corridor.empty() || bool(contact_zone); }
-    void clear_overlay() { additions.clear(); removals.clear(); corridor.clear(); contact_zone.reset(); }
+    bool has_coverage() const { return ! corridor.empty() || bool(contact_zone) || ! partitions.empty(); }
+    bool has_region_delta(int region_index) const
+    {
+        for (const SilhouettePartition &p : partitions)
+            if (p.region_index == region_index)
+                return true;
+        for (const Addition &a : additions)
+            if (a.region_index == region_index)
+                return true;
+        for (const Removal &r : removals)
+            if (r.region_index == region_index)
+                return true;
+        for (const SingleRib &rib : single_ribs)
+            if (rib.region_index == region_index)
+                return true;
+        return false;
+    }
+    void clear_overlay()
+    {
+        additions.clear();
+        removals.clear();
+        single_ribs.clear();
+        partitions.clear();
+        corridor.clear();
+        contact_zone.reset();
+        no_anchor_zones.clear();
+        interface_weld_zones.clear();
+        interface_weld_zones_bbox = BoundingBox();
+    }
 };
 
 class Layer

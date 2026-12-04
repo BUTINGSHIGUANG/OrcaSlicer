@@ -1457,30 +1457,14 @@ void PrintObject::detect_surfaces_type()
 
                     // Contact-face interlocking: this band is material provided by the neighbouring
                     // body on the adjoining layers. It must not be typed as a top / bottom / bridge
-                    // surface of this object; it is printed as solid infill instead. Only layers
-                    // that really change their slices use the corridor, so the top / bottom shell
-                    // layers and their neighbours keep the original surface typing.
+                    // surface of this object. Under V2 iso-stiffness design, tongues stay sparse
+                    // (stInternal) unless explicitly printed via SingleRib thin_fills, preventing
+                    // hard solid nodes inside flexible TPU parts.
                     const bool interlocked_layer = layer->layer_interlocking.has_geometry();
                     ExPolygons corridor_here;
-                    if (interlocked_layer && ! layer->layer_interlocking.corridor.empty())
+                    if (interlocked_layer && layer->layer_interlocking.partitions.empty() &&
+                        ! layer->layer_interlocking.corridor.empty())
                         corridor_here = intersection_ex(layer->layer_interlocking.corridor, layerm_slices_surfaces);
-                    // A narrow tongue is functional material and is printed solid. A wide tongue
-                    // carries the region's sparse infill instead (its own perimeters are removed by
-                    // the wall generator), so it keeps the normal surface type and only the corridor
-                    // trimming below keeps it away from the top / bottom classification.
-                    ExPolygons interlocking_solid;
-                    if (interlocked_layer) {
-                        for (const LayerInterlockingDelta::Addition &addition : layer->layer_interlocking.additions)
-                            if (addition.region_index == int(region_id) && ! addition.wide)
-                                expolygons_append(interlocking_solid, addition.polygons);
-                        // A narrow tongue keeps its walls; the band on the receiver side is printed
-                        // solid so those walls bond to full material instead of a few infill lines.
-                        for (const LayerInterlockingDelta::Removal &removal : layer->layer_interlocking.removals)
-                            if (removal.region_index == int(region_id) && ! removal.wide)
-                                expolygons_append(interlocking_solid, removal.fill_band);
-                        if (! interlocking_solid.empty())
-                            interlocking_solid = intersection_ex(interlocking_solid, layerm_slices_surfaces);
-                    }
 
                     // find top surfaces (difference between current surfaces
                     // of current layer and upper one)
@@ -1643,16 +1627,7 @@ void PrintObject::detect_surfaces_type()
                     {
                         Polygons topbottom = to_polygons(top);
                         polygons_append(topbottom, to_polygons(bottom));
-                        ExPolygons internal = diff_ex(surfaces_prev_expolys, topbottom);
-                        if (! interlocking_solid.empty()) {
-                            // The interlocking tongue is functional material: print it solid.
-                            ExPolygons tongue_solid = intersection_ex(internal, interlocking_solid);
-                            internal = diff_ex(internal, interlocking_solid);
-                            surfaces_append(surfaces_out, std::move(internal), stInternal);
-                            surfaces_append(surfaces_out, std::move(tongue_solid), stInternalSolid);
-                        } else {
-                            surfaces_append(surfaces_out, std::move(internal), stInternal);
-                        }
+                        surfaces_append(surfaces_out, diff_ex(surfaces_prev_expolys, topbottom), stInternal);
                     }
 
                     surfaces_append(surfaces_out, std::move(top));
