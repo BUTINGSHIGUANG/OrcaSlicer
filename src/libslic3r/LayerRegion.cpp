@@ -545,10 +545,9 @@ void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src
         }
 
         // Angle-independent 1D arc-length trim ONLY at cross-owner transitions:
-        //   Wall 0: 0.04 mm per side (0.08 mm exact total centerline gap regardless of seam angle)
-        //   Wall 1+: 0.02 mm per side (0.04 mm exact total centerline gap regardless of seam angle)
-        const double trim_dist = double(scale_(is_outer ? 0.04 : 0.02));
-        const double min_emit  = double(scale_(0.05));
+        //   0.35 * path_width per side -> 0.70 * w exact centerline spacing at ALL angles
+        //   (30% semicircular cap weld kiss with zero over-extrusion or outer seam gap).
+        const double min_emit = double(scale_(0.05));
 
         for (size_t ri = 0; ri < runs.size(); ++ri) {
             const OwnerRun1D &run = runs[ri];
@@ -577,10 +576,14 @@ void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src
 
             const bool trim_s = is_loop || (ri > 0);
             const bool trim_e = is_loop || (ri + 1 < runs.size());
-            if (trim_s)
-                trim_paths_front(raw_paths, trim_dist);
-            if (trim_e)
-                trim_paths_back(raw_paths, trim_dist);
+            if (trim_s && ! raw_paths.empty()) {
+                const double w_start = std::max(0.35, double(raw_paths.front().width));
+                trim_paths_front(raw_paths, double(scale_(0.35 * w_start)));
+            }
+            if (trim_e && ! raw_paths.empty()) {
+                const double w_end = std::max(0.35, double(raw_paths.back().width));
+                trim_paths_back(raw_paths, double(scale_(0.35 * w_end)));
+            }
 
             double final_len = 0.0;
             for (const ExtrusionPath &ep : raw_paths)
@@ -1029,23 +1032,20 @@ void LayerRegion::make_perimeters_for_silhouette_cluster(Layer &layer, const std
 
             part->u_fill_cavity = u_fill_cavity;
             if (! u_fill_cavity.empty() && ! part->shifted_seam_line.empty()) {
-                const double sparse_w = std::max(0.40, double(layerm->flow(frInfill).width()));
-                const double solid_w  = std::max(0.40, double(layerm->flow(frSolidInfill).width()));
-                const coord_t r_sparse = coord_t(scale_(0.5 * sparse_w + 0.22));
-                const coord_t r_solid  = coord_t(scale_(0.5 * solid_w + 0.10));
+                const double  sparse_w = std::max(0.40, double(layerm->flow(frInfill).width()));
+                const coord_t r_sparse = coord_t(scale_(0.18 * sparse_w));
 
-                // Two-sided overlap band across shifted_seam_line (clipped to u_fill_cavity)
-                // so group_fills() bridges ApplySafetyOffset micro-slits cleanly without islands.
+                // V3.2: solid infill stops cleanly at its natural -0.45*w boundary (zero vertical turnaround
+                // interference), while two-sided sparse overlap lets grid diagonals kiss cleanly at 0.34mm.
+                part->fill_overlap_solid.clear();
                 part->fill_overlap_sparse = intersection_ex(
                     offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.08)))),
                     u_fill_cavity);
-                part->fill_overlap_solid  = intersection_ex(
-                    offset_ex(part->shifted_seam_line, float(r_solid + coord_t(scale_(0.08)))),
-                    u_fill_cavity);
 
                 if (! u_inner.empty()) {
+                    const coord_t na_rad = coord_t(scale_(0.5 * sparse_w + 0.30));
                     ExPolygons na = intersection_ex(
-                        offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.25)))),
+                        offset_ex(part->shifted_seam_line, float(na_rad)),
                         u_inner);
                     expolygons_append(delta.no_anchor_zones, std::move(na));
                 }

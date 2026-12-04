@@ -1149,29 +1149,42 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		}
 	}
 
-	// V3.1 TPU bonding: fuse co-linear overlap bands across ApplySafetyOffset micro-slits
-	// so adjacent fills share connected expanded geometry (zero floating dot islands).
+	// V3.2 TPU bonding:
+	// - Open-ended solid patterns (ipMonotonicLine / ipLine) stop at +/- 0.09 mm along
+	//   shifted_seam_line so unlinked endcaps kiss cleanly without 0.05 mm collision.
+	// - Linked solid surfaces stay unmodified so turnaround vertical lines keep exact 0.90*w clearance.
+	// - Sparse infill fuses co-linear overlap bands by 0.18*fw so opposing ends kiss gently.
 	if (! layer.layer_interlocking.partitions.empty()) {
 		for (SurfaceFill &sf : surface_fills) {
-			if (sf.expolygons.empty() || sf.params.bridge || sf.surface.surface_type == stInternalVoid)
+			if (sf.expolygons.empty() || sf.params.bridge)
+				continue;
+			if (sf.surface.is_solid()) {
+				if (sf.params.pattern == ipMonotonicLine || sf.params.pattern == ipLine) {
+					ExPolygons seam_band;
+					for (size_t r_idx : sf.region_id_group) {
+						const LayerInterlockingDelta::SilhouettePartition *part =
+							layer.layer_interlocking.find_partition(int(r_idx));
+						if (part != nullptr && ! part->shifted_seam_line.empty())
+							expolygons_append(seam_band, part->shifted_seam_line);
+					}
+					if (! seam_band.empty())
+						sf.expolygons = diff_ex(sf.expolygons, offset_ex(union_ex(seam_band), float(scale_(0.01))));
+				}
+				continue;
+			}
+			if (sf.surface.surface_type != stInternal)
 				continue;
 			ExPolygons overlap_band;
 			for (size_t r_idx : sf.region_id_group) {
 				const LayerInterlockingDelta::SilhouettePartition *part =
 					layer.layer_interlocking.find_partition(int(r_idx));
-				if (part == nullptr)
+				if (part == nullptr || part->fill_overlap_sparse.empty())
 					continue;
-				const ExPolygons &cand = sf.surface.is_solid() ?
-					part->fill_overlap_solid :
-					(sf.surface.surface_type == stInternal ? part->fill_overlap_sparse : ExPolygons{});
-				if (! cand.empty())
-					expolygons_append(overlap_band, cand);
+				expolygons_append(overlap_band, part->fill_overlap_sparse);
 			}
 			if (! overlap_band.empty()) {
 				const double fw = std::max(0.40, double(sf.params.flow.width()));
-				const coord_t r_expand = sf.surface.is_solid() ?
-					coord_t(scale_(0.5 * fw + 0.10)) :
-					coord_t(scale_(0.5 * fw + 0.22));
+				const coord_t r_expand = coord_t(scale_(0.18 * fw));
 				ExPolygons expanded = intersection_ex(
 					offset_ex(sf.expolygons, float(r_expand)),
 					union_ex(overlap_band));
