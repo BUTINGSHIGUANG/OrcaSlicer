@@ -202,9 +202,10 @@ struct LayerInterlockingDelta
         int         cluster_id { -1 };
         ExPolygons  combined_silhouette;     // Closed cluster silhouette U_C in object coords
         ExPolygons  non_contact_slices;      // Islands of this region not touching any neighbor
-        ExPolygons  outer_clip_domain;       // Keep domain for Wall 0 (CAD seam with -0.375*w0)
-        ExPolygons  inner_clip_domain;       // Keep domain for Wall 1..W-1 (shifted seam with -0.25*w1)
+        ExPolygons  outer_clip_domain;       // Zero-gap CAD domain D_i^(0) for 1D partitioning of Wall 0
+        ExPolygons  inner_clip_domain;       // Zero-gap shifted domain D_i^(1) for 1D partitioning of Wall 1..W-1
         ExPolygons  fill_domain;             // Exact disjoint shifted domain D_i^(1) in U_C
+        ExPolygons  base_seam_line;          // Thin band (+/- 0.08mm) along CAD seam in U_C
         ExPolygons  shifted_seam_line;       // Thin band (+/- 0.08mm) along active shifted seam in U_C
         bool        has_shared_infill_bbox { false };
         BoundingBox shared_infill_bbox;      // Cluster bbox in object coords for cross-object alignment

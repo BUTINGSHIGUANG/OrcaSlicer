@@ -1149,8 +1149,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		}
 	}
 
-	// V3 TPU bonding: expand fill polygons co-linearly into the neighboring region's fill cavity
-	// around shifted_seam_line after all surface typing has finalized.
+	// V3.1 TPU bonding: fuse co-linear overlap bands across ApplySafetyOffset micro-slits
+	// so adjacent fills share connected expanded geometry (zero floating dot islands).
 	if (! layer.layer_interlocking.partitions.empty()) {
 		for (SurfaceFill &sf : surface_fills) {
 			if (sf.expolygons.empty() || sf.params.bridge || sf.surface.surface_type == stInternalVoid)
@@ -1168,11 +1168,23 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 					expolygons_append(overlap_band, cand);
 			}
 			if (! overlap_band.empty()) {
-				ExPolygons adj = intersection_ex(
-					union_ex(overlap_band),
-					offset_ex(sf.expolygons, float(scale_(0.80))));
-				if (! adj.empty())
-					sf.expolygons = union_ex(sf.expolygons, adj);
+				const double fw = std::max(0.40, double(sf.params.flow.width()));
+				const coord_t r_expand = sf.surface.is_solid() ?
+					coord_t(scale_(0.5 * fw + 0.10)) :
+					coord_t(scale_(0.5 * fw + 0.22));
+				ExPolygons expanded = intersection_ex(
+					offset_ex(sf.expolygons, float(r_expand)),
+					union_ex(overlap_band));
+				if (! expanded.empty()) {
+					const ExPolygons touch_seed = offset_ex(sf.expolygons, float(scale_(0.03)));
+					ExPolygons attached;
+					attached.reserve(expanded.size());
+					for (ExPolygon &ep : expanded)
+						if (! intersection_ex(ep, touch_seed).empty())
+							attached.emplace_back(std::move(ep));
+					if (! attached.empty())
+						sf.expolygons = union_ex(sf.expolygons, attached);
+				}
 			}
 		}
 	}
@@ -1312,6 +1324,51 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 		if (! surface_fill.surface.is_solid() && ! surface_fill.params.bridge &&
 			! this->layer_interlocking.no_anchor_zones.empty())
 			params.no_anchor_zones = &this->layer_interlocking.no_anchor_zones;
+
+		ExPolygons orig_domain;
+		if (part != nullptr && ! surface_fill.params.bridge) {
+			for (size_t r_idx : surface_fill.region_id_group) {
+				if (const LayerInterlockingDelta::SilhouettePartition *p = this->layer_interlocking.find_partition(int(r_idx))) {
+					expolygons_append(orig_domain, p->fill_domain);
+					expolygons_append(orig_domain, p->non_contact_slices);
+				}
+			}
+			if (! orig_domain.empty())
+				orig_domain = union_ex(orig_domain);
+		}
+		const double stub_prune_len = double(scale_(1.50));
+		auto prune_stray_stubs = [&](auto &self, ExtrusionEntitiesPtr &entities, size_t start_idx) -> void {
+			size_t write_idx = start_idx;
+			for (size_t i = start_idx; i < entities.size(); ++i) {
+				ExtrusionEntity *ent = entities[i];
+				if (auto *coll = dynamic_cast<ExtrusionEntityCollection *>(ent)) {
+					self(self, coll->entities, 0);
+					if (coll->entities.empty()) {
+						delete coll;
+						continue;
+					}
+					entities[write_idx++] = ent;
+				} else if (auto *ep = dynamic_cast<ExtrusionPath *>(ent)) {
+					if (ep->polyline.length() < stub_prune_len &&
+						intersection_pl(Polylines { ep->polyline }, orig_domain).empty()) {
+						delete ep;
+						continue;
+					}
+					entities[write_idx++] = ent;
+				} else if (auto *emp = dynamic_cast<ExtrusionMultiPath *>(ent)) {
+					if (emp->length() < stub_prune_len &&
+						intersection_pl(emp->as_polylines(), orig_domain).empty()) {
+						delete emp;
+						continue;
+					}
+					entities[write_idx++] = ent;
+				} else {
+					entities[write_idx++] = ent;
+				}
+			}
+			entities.resize(write_idx);
+		};
+
 		for (ExPolygon& expoly : surface_fill.expolygons) {
 
       f->no_overlap_expolygons = intersection_ex(surface_fill.no_overlap_expolygons, ExPolygons() = {expoly}, ApplySafetyOffset::Yes);
@@ -1335,9 +1392,13 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
                 params.dont_adjust = true;
             }
 			// BBS: make fill
+			ExtrusionEntitiesPtr &dst_fills = m_regions[surface_fill.region_id]->fills.entities;
+			const size_t before_cnt = dst_fills.size();
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+				dst_fills);
+			if (! orig_domain.empty() && dst_fills.size() > before_cnt)
+				prune_stray_stubs(prune_stray_stubs, dst_fills, before_cnt);
 		}
     }
 

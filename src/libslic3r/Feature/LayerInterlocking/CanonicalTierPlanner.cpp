@@ -73,15 +73,18 @@ CandidateShiftTransfer plan_column_shift(const ExPolygons          &slices_a,
 
     // Depth-guarded shift distance:
     // - Ultra-thin receiver (< 1.6 mm): Z-Cap layer (0 reverse cut so thin strap/ring isn't severed).
-    // - Moderate receiver (1.6 .. 3.0 mm): scaled cleanly inside receiver thickness.
-    // - Wide receiver (>= 3.0 mm): full configured extension * 3-layer boundary ramp.
+    // - Tight receiver (1.6 .. 2.4 mm): shallow interlock well inside receiver thickness.
+    // - Moderate receiver (2.4 .. 4.0 mm): preserve >= 1.0 mm opposite-wall backing so Wall 1 isn't grazed.
+    // - Wide receiver (>= 4.0 mm): full configured extension * 3-layer boundary ramp.
     const double ext_mm        = std::max(0.4, unscale<double>(settings.extension));
     const double recv_depth_mm = a_owns ? node.depth_b_mm : node.depth_a_mm;
     double       d_lap_mm      = 0.;
     if (recv_depth_mm < 1.6) {
         return out;
-    } else if (recv_depth_mm < 3.0) {
-        d_lap_mm = std::min(ext_mm, std::max(1.5, 0.85 * recv_depth_mm)) * node.ramp_factor;
+    } else if (recv_depth_mm < 2.4) {
+        d_lap_mm = std::min(ext_mm, std::max(1.4, 0.72 * recv_depth_mm)) * node.ramp_factor;
+    } else if (recv_depth_mm < 4.0) {
+        d_lap_mm = std::min(ext_mm, std::max(1.5, recv_depth_mm - 1.0)) * node.ramp_factor;
     } else {
         d_lap_mm = ext_mm * node.ramp_factor;
     }
@@ -101,11 +104,15 @@ CandidateShiftTransfer plan_column_shift(const ExPolygons          &slices_a,
     if (m_core.empty())
         return out;
 
-    // Pure smooth rounded offset envelope (no square sawtooth lobes!).
-    ExPolygons lap  = offset_ex(node.zone, float(scale_(d_lap_mm)));
-    ExPolygons core = intersection_ex(intersection_ex(lap, recv), m_core);
-    core            = filter_rooted_transfer_pieces(std::move(core), owner, line_w);
-    core            = simplify_clean_ex(std::move(core), 0.44);
+    // Pure smooth rounded offset envelope (no square sawtooth lobes!) with root-preserving cleanup
+    // so the root edge against `owner` is never eroded into a trapped CAD-seam moat.
+    ExPolygons lap        = offset_ex(node.zone, float(scale_(d_lap_mm)));
+    ExPolygons raw_core   = intersection_ex(intersection_ex(lap, recv), m_core);
+    ExPolygons owner_root = intersection_ex(offset_ex(node.zone, float(scale_(0.60))), owner);
+    ExPolygons joined     = owner_root.empty() ? raw_core : union_ex(raw_core, owner_root);
+    joined                = simplify_clean_ex(std::move(joined), 0.44);
+    ExPolygons core       = intersection_ex(joined, recv);
+    core                  = filter_rooted_transfer_pieces(std::move(core), owner, line_w);
     if (core.empty() || area(core) < double(line_w) * double(line_w))
         return out;
 

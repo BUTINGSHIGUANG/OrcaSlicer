@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <map>
 
@@ -99,168 +100,535 @@ bool paths_can_coalesce(const ExtrusionPath &a, const ExtrusionPath &b)
            std::abs(a.mm3_per_mm - b.mm3_per_mm) < 1e-5;
 }
 
-// Keep only the portions of `entities` inside `outer_keep` (for Wall 0) or `inner_keep`
-// (for Wall 1..W-1 and thin fills), preserving path order, subpath attributes, and loop
-// continuity across the seam wrap-around point.
-void partition_silhouette_extrusions(const ExtrusionEntityCollection &src,
-                                     const ExPolygons                &outer_keep,
-                                     const BoundingBox               &outer_bb,
-                                     const ExPolygons                &inner_keep,
-                                     const BoundingBox               &inner_bb,
-                                     bool                             use_inner_for_all,
-                                     ExtrusionEntityCollection       &dst)
+struct ClusterDomainSeg
 {
-    const double min_piece_len = scale_(0.15);
-    const double no_clip_tol   = scale_(0.02);
+    Point   a;
+    Point   b;
+    coord_t minx { 0 };
+    coord_t miny { 0 };
+    coord_t maxx { 0 };
+    coord_t maxy { 0 };
+};
 
+struct ClusterDomainEntry
+{
+    int                      target_slot { -1 }; // >= 0 if member belongs to current sub_group, else -1
+    ExPolygons               polys;
+    std::vector<BoundingBox> poly_bbs;
+    BoundingBox              total_bb;
+};
+
+struct ClusterDomainSet
+{
+    std::vector<ClusterDomainEntry> entries;
+    std::vector<ClusterDomainSeg>   boundary_segs;
+    BoundingBox                     seam_bb;
+};
+
+void build_cluster_domain_set(ClusterDomainSet &ds, const ExPolygons &seam_lines)
+{
+    ds.boundary_segs.clear();
+    ds.seam_bb = BoundingBox();
+    for (const ExPolygon &ex : seam_lines)
+        ds.seam_bb.merge(get_extents(ex));
+    if (ds.seam_bb.defined)
+        ds.seam_bb.offset(coordf_t(scale_(0.60)));
+
+    auto add_ring = [&](const Polygon &ring) {
+        if (ring.points.size() < 2)
+            return;
+        for (size_t i = 0; i < ring.points.size(); ++i) {
+            const Point &a = ring.points[i];
+            const Point &b = ring.points[(i + 1) % ring.points.size()];
+            if (a == b)
+                continue;
+            ClusterDomainSeg seg;
+            seg.a    = a;
+            seg.b    = b;
+            seg.minx = std::min(a.x(), b.x());
+            seg.miny = std::min(a.y(), b.y());
+            seg.maxx = std::max(a.x(), b.x());
+            seg.maxy = std::max(a.y(), b.y());
+            ds.boundary_segs.emplace_back(seg);
+        }
+    };
+
+    for (ClusterDomainEntry &entry : ds.entries) {
+        entry.poly_bbs.clear();
+        entry.poly_bbs.reserve(entry.polys.size());
+        entry.total_bb = BoundingBox();
+        for (const ExPolygon &ex : entry.polys) {
+            BoundingBox bb = get_extents(ex);
+            entry.poly_bbs.push_back(bb);
+            entry.total_bb.merge(bb);
+            add_ring(ex.contour);
+            for (const Polygon &h : ex.holes)
+                add_ring(h);
+        }
+    }
+}
+
+double point_to_seg_dist2(const Point &p, const Point &a, const Point &b)
+{
+    const double vx = double(b.x() - a.x());
+    const double vy = double(b.y() - a.y());
+    const double wx = double(p.x() - a.x());
+    const double wy = double(p.y() - a.y());
+    const double vv = vx * vx + vy * vy;
+    double t = (vv > 1e-12) ? ((wx * vx + wy * vy) / vv) : 0.0;
+    t = std::clamp(t, 0.0, 1.0);
+    const double dx = double(a.x()) + t * vx - double(p.x());
+    const double dy = double(a.y()) + t * vy - double(p.y());
+    return dx * dx + dy * dy;
+}
+
+int classify_domain_point(const ClusterDomainSet &ds, const Point &p)
+{
+    for (size_t idx = 0; idx < ds.entries.size(); ++idx) {
+        const ClusterDomainEntry &entry = ds.entries[idx];
+        if (! entry.total_bb.defined || ! entry.total_bb.contains(p))
+            continue;
+        for (size_t k = 0; k < entry.polys.size(); ++k) {
+            if (entry.poly_bbs[k].contains(p) && entry.polys[k].contains(p))
+                return int(idx);
+        }
+    }
+
+    int    best_idx   = -1;
+    double best_dist2 = std::numeric_limits<double>::max();
+    for (size_t idx = 0; idx < ds.entries.size(); ++idx) {
+        const ClusterDomainEntry &entry = ds.entries[idx];
+        for (const ExPolygon &ex : entry.polys) {
+            auto check_ring = [&](const Polygon &ring) {
+                if (ring.points.empty())
+                    return;
+                if (ring.points.size() == 1) {
+                    const double d2 = point_to_seg_dist2(p, ring.points[0], ring.points[0]);
+                    if (d2 < best_dist2) {
+                        best_dist2 = d2;
+                        best_idx   = int(idx);
+                    }
+                    return;
+                }
+                for (size_t i = 0; i < ring.points.size(); ++i) {
+                    const double d2 = point_to_seg_dist2(p, ring.points[i], ring.points[(i + 1) % ring.points.size()]);
+                    if (d2 < best_dist2) {
+                        best_dist2 = d2;
+                        best_idx   = int(idx);
+                    }
+                }
+            };
+            check_ring(ex.contour);
+            for (const Polygon &h : ex.holes)
+                check_ring(h);
+        }
+    }
+    return best_idx;
+}
+
+std::vector<double> segment_boundary_params(const ClusterDomainSet &ds, const Point &a, const Point &b)
+{
+    std::vector<double> ts { 0.0, 1.0 };
+    const coord_t sminx = std::min(a.x(), b.x()) - 4;
+    const coord_t sminy = std::min(a.y(), b.y()) - 4;
+    const coord_t smaxx = std::max(a.x(), b.x()) + 4;
+    const coord_t smaxy = std::max(a.y(), b.y()) + 4;
+
+    const double dx = double(b.x() - a.x());
+    const double dy = double(b.y() - a.y());
+    const double len2 = dx * dx + dy * dy;
+    if (len2 < 1.0)
+        return ts;
+
+    const double collinear_tol = double(scale_(0.005));
+    for (const ClusterDomainSeg &seg : ds.boundary_segs) {
+        if (seg.maxx < sminx || seg.minx > smaxx || seg.maxy < sminy || seg.miny > smaxy)
+            continue;
+        const double ex = double(seg.b.x() - seg.a.x());
+        const double ey = double(seg.b.y() - seg.a.y());
+        const double denom = dx * ey - dy * ex;
+        const double acx = double(seg.a.x() - a.x());
+        const double acy = double(seg.a.y() - a.y());
+        if (std::abs(denom) > 1e-6) {
+            const double t = (acx * ey - acy * ex) / denom;
+            const double u = (acx * dy - acy * dx) / denom;
+            if (t > 1e-6 && t < 1.0 - 1e-6 && u >= -1e-4 && u <= 1.0 + 1e-4)
+                ts.push_back(t);
+        } else {
+            // Nearly collinear boundary segment: project its endpoints onto AB if within tolerance.
+            const double perp = std::abs(acx * dy - acy * dx) / std::sqrt(len2);
+            if (perp <= collinear_tol) {
+                const double tc = (acx * dx + acy * dy) / len2;
+                const double td = (double(seg.b.x() - a.x()) * dx + double(seg.b.y() - a.y()) * dy) / len2;
+                if (tc > 1e-6 && tc < 1.0 - 1e-6)
+                    ts.push_back(tc);
+                if (td > 1e-6 && td < 1.0 - 1e-6)
+                    ts.push_back(td);
+            }
+        }
+    }
+
+    std::sort(ts.begin(), ts.end());
+    std::vector<double> uniq;
+    uniq.reserve(ts.size());
+    for (double t : ts) {
+        if (uniq.empty() || t - uniq.back() > 1e-6)
+            uniq.push_back(t);
+    }
+    if (! uniq.empty())
+        uniq.back() = 1.0;
+    return uniq;
+}
+
+void trim_paths_front(ExtrusionPaths &paths, double trim_len)
+{
+    if (trim_len <= 0. || paths.empty())
+        return;
+    double rem = trim_len;
+    while (! paths.empty() && rem > 1e-6) {
+        Points &pts = paths.front().polyline.points;
+        while (pts.size() >= 2 && rem > 1e-6) {
+            const double seg_len = std::hypot(double(pts[1].x() - pts[0].x()), double(pts[1].y() - pts[0].y()));
+            if (seg_len <= rem + 1e-6) {
+                rem -= seg_len;
+                pts.erase(pts.begin());
+            } else {
+                const double f = rem / seg_len;
+                pts[0] = Point(
+                    coord_t(std::llround(double(pts[0].x()) + f * double(pts[1].x() - pts[0].x()))),
+                    coord_t(std::llround(double(pts[0].y()) + f * double(pts[1].y() - pts[0].y()))));
+                rem = 0.;
+            }
+        }
+        if (pts.size() < 2)
+            paths.erase(paths.begin());
+    }
+}
+
+void trim_paths_back(ExtrusionPaths &paths, double trim_len)
+{
+    if (trim_len <= 0. || paths.empty())
+        return;
+    double rem = trim_len;
+    while (! paths.empty() && rem > 1e-6) {
+        Points &pts = paths.back().polyline.points;
+        while (pts.size() >= 2 && rem > 1e-6) {
+            const size_t n = pts.size();
+            const double seg_len = std::hypot(double(pts[n - 1].x() - pts[n - 2].x()), double(pts[n - 1].y() - pts[n - 2].y()));
+            if (seg_len <= rem + 1e-6) {
+                rem -= seg_len;
+                pts.pop_back();
+            } else {
+                const double f = rem / seg_len;
+                pts[n - 1] = Point(
+                    coord_t(std::llround(double(pts[n - 1].x()) + f * double(pts[n - 2].x() - pts[n - 1].x()))),
+                    coord_t(std::llround(double(pts[n - 1].y()) + f * double(pts[n - 2].y() - pts[n - 1].y()))));
+                rem = 0.;
+            }
+        }
+        if (pts.size() < 2)
+            paths.pop_back();
+    }
+}
+
+struct SubSeg1D
+{
+    size_t subpath_idx { 0 };
+    Point  a;
+    Point  b;
+    double len { 0.0 };
+    int    owner { -1 };
+};
+
+struct OwnerRun1D
+{
+    int                   owner { -1 };
+    std::vector<SubSeg1D> segs;
+    double                total_len { 0.0 };
+};
+
+void merge_adjacent_runs_1d(std::vector<OwnerRun1D> &runs, bool is_loop)
+{
+    if (runs.empty())
+        return;
+    std::vector<OwnerRun1D> merged;
+    merged.reserve(runs.size());
+    for (OwnerRun1D &r : runs) {
+        if (! merged.empty() && merged.back().owner == r.owner) {
+            merged.back().total_len += r.total_len;
+            merged.back().segs.insert(merged.back().segs.end(),
+                                      std::make_move_iterator(r.segs.begin()),
+                                      std::make_move_iterator(r.segs.end()));
+        } else {
+            merged.emplace_back(std::move(r));
+        }
+    }
+    if (is_loop && merged.size() >= 2 && merged.back().owner == merged.front().owner) {
+        OwnerRun1D &front = merged.front();
+        OwnerRun1D &back  = merged.back();
+        back.segs.insert(back.segs.end(),
+                         std::make_move_iterator(front.segs.begin()),
+                         std::make_move_iterator(front.segs.end()));
+        back.total_len += front.total_len;
+        front = std::move(back);
+        merged.pop_back();
+    }
+    runs = std::move(merged);
+}
+
+// Partition every extrusion entity in `src` exactly ONCE across all cluster regions using
+// 1D boundary intersection, A-B-A short-fragment absorption, and angle-independent 1D trim.
+void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src,
+                                      const ClusterDomainSet                 &outer_ds,
+                                      const ClusterDomainSet                 &inner_ds,
+                                      bool                                    use_inner_for_all,
+                                      std::vector<ExtrusionEntityCollection*> &out_by_slot)
+{
     auto same_point_approx = [](const Point &a, const Point &b) -> bool {
         return std::abs(a.x() - b.x()) <= 4 && std::abs(a.y() - b.y()) <= 4;
     };
 
-    auto clip_subpaths = [&](const ExtrusionPaths &subpaths,
-                             int                   fallback_inset,
-                             const ExPolygons     &keep_polys,
-                             const BoundingBox    &keep_bb,
-                             ExtrusionEntitiesPtr &out_entities) -> int {
-        // Returns: 0 = completely outside (drop), 1 = completely inside (keep intact), 2 = clipped
-        if (keep_polys.empty() || ! keep_bb.defined)
-            return 0;
+    auto split_entity_1d = [&](const ExtrusionEntity   *orig_entity,
+                               const ExtrusionPaths    &subpaths,
+                               int                      fallback_inset,
+                               bool                     is_loop,
+                               bool                     is_outer,
+                               const ClusterDomainSet  &ds) {
+        if (subpaths.empty() || ds.entries.empty())
+            return;
 
-        double total_len = 0.;
-        double kept_len  = 0.;
-        std::vector<ExtrusionPath> pieces_out;
+        BoundingBox entity_bb;
+        Point sample_pt;
+        bool has_sample = false;
         for (const ExtrusionPath &sub : subpaths) {
-            if (sub.polyline.points.size() < 2)
-                continue;
-            const double sub_len = sub.polyline.length();
-            total_len += sub_len;
-            if (! get_extents(sub.polyline).overlap(keep_bb))
-                continue;
-
-            Polylines kept_pls = intersection_pl(Polylines { sub.polyline }, keep_polys);
-            for (const Polyline &pl : kept_pls) {
-                if (pl.points.size() < 2)
-                    continue;
-                kept_len += pl.length();
-                ExtrusionPath piece(pl, sub);
-                if (piece.inset_idx < 0 && fallback_inset >= 0)
-                    piece.inset_idx = fallback_inset;
-                pieces_out.emplace_back(std::move(piece));
-            }
-        }
-        if (total_len <= 0. || kept_len <= min_piece_len || pieces_out.empty())
-            return 0;
-        if (kept_len >= total_len - no_clip_tol)
-            return 1;
-
-        std::vector<ExtrusionPaths> chains;
-        for (ExtrusionPath &seg : pieces_out) {
-            if (! chains.empty() && same_point_approx(chains.back().back().last_point(), seg.first_point())) {
-                seg.polyline.points.front() = chains.back().back().last_point();
-                chains.back().emplace_back(std::move(seg));
-            } else {
-                chains.emplace_back();
-                chains.back().emplace_back(std::move(seg));
-            }
-        }
-        if (chains.size() >= 2 && same_point_approx(chains.back().back().last_point(), chains.front().front().first_point())) {
-            chains.front().front().polyline.points.front() = chains.back().back().last_point();
-            ExtrusionPaths merged = std::move(chains.back());
-            chains.pop_back();
-            merged.insert(merged.end(), std::make_move_iterator(chains.front().begin()), std::make_move_iterator(chains.front().end()));
-            chains.front() = std::move(merged);
-        }
-
-        for (ExtrusionPaths &chain : chains) {
-            double chain_len = 0.;
-            for (const ExtrusionPath &p : chain)
-                chain_len += p.polyline.length();
-            if (chain_len <= min_piece_len)
-                continue;
-
-            // Coalesce consecutive subpaths with identical extrusion attributes (removes loop seam split).
-            ExtrusionPaths coalesced;
-            coalesced.reserve(chain.size());
-            for (ExtrusionPath &p : chain) {
-                if (! coalesced.empty() && paths_can_coalesce(coalesced.back(), p) &&
-                    same_point_approx(coalesced.back().last_point(), p.first_point())) {
-                    if (p.polyline.points.size() > 1)
-                        coalesced.back().polyline.points.insert(
-                            coalesced.back().polyline.points.end(),
-                            p.polyline.points.begin() + 1, p.polyline.points.end());
-                } else {
-                    coalesced.emplace_back(std::move(p));
+            if (! sub.polyline.points.empty()) {
+                entity_bb.merge(get_extents(sub.polyline));
+                if (! has_sample) {
+                    const Points &pts = sub.polyline.points;
+                    sample_pt  = (pts.size() >= 2) ?
+                        Point((pts[0].x() + pts[1].x()) / 2, (pts[0].y() + pts[1].y()) / 2) :
+                        pts[0];
+                    has_sample = true;
                 }
             }
-            if (coalesced.empty())
+        }
+        if (! has_sample)
+            return;
+
+        // Fast path: entity is far away from any seam transition -> classify once and keep intact.
+        if (ds.entries.size() == 1 || ! ds.seam_bb.defined || ! entity_bb.overlap(ds.seam_bb)) {
+            const int dom_idx = (ds.entries.size() == 1) ? 0 : classify_domain_point(ds, sample_pt);
+            if (dom_idx >= 0) {
+                const int slot = ds.entries[size_t(dom_idx)].target_slot;
+                if (slot >= 0 && slot < int(out_by_slot.size()))
+                    out_by_slot[size_t(slot)]->entities.push_back(orig_entity->clone());
+            }
+            return;
+        }
+
+        // Exact 1D interval ownership along all segments of the entity.
+        std::vector<OwnerRun1D> runs;
+        for (size_t sp_idx = 0; sp_idx < subpaths.size(); ++sp_idx) {
+            const Points &pts = subpaths[sp_idx].polyline.points;
+            if (pts.size() < 2)
                 continue;
-            if (coalesced.size() == 1) {
-                out_entities.push_back(new ExtrusionPath(std::move(coalesced.front())));
-            } else {
-                ExtrusionMultiPath *mp = new ExtrusionMultiPath(std::move(coalesced));
-                if (mp->inset_idx < 0 && fallback_inset >= 0)
-                    mp->inset_idx = fallback_inset;
-                out_entities.push_back(mp);
+            for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                const Point &a = pts[k];
+                const Point &b = pts[k + 1];
+                if (a == b)
+                    continue;
+                const std::vector<double> ts = segment_boundary_params(ds, a, b);
+                Point prev_pt = a;
+                for (size_t ti = 0; ti + 1 < ts.size(); ++ti) {
+                    const double t1 = ts[ti + 1];
+                    const Point  next_pt = (ti + 2 == ts.size()) ? b : Point(
+                        coord_t(std::llround(double(a.x()) + t1 * double(b.x() - a.x()))),
+                        coord_t(std::llround(double(a.y()) + t1 * double(b.y() - a.y()))));
+                    if (prev_pt == next_pt)
+                        continue;
+                    const Point mid((prev_pt.x() + next_pt.x()) / 2, (prev_pt.y() + next_pt.y()) / 2);
+                    const double seg_len = std::hypot(double(next_pt.x() - prev_pt.x()), double(next_pt.y() - prev_pt.y()));
+                    const int owner = classify_domain_point(ds, mid);
+
+                    SubSeg1D seg;
+                    seg.subpath_idx = sp_idx;
+                    seg.a           = prev_pt;
+                    seg.b           = next_pt;
+                    seg.len         = seg_len;
+                    seg.owner       = owner;
+                    if (! runs.empty() && runs.back().owner == owner) {
+                        runs.back().total_len += seg_len;
+                        runs.back().segs.emplace_back(seg);
+                    } else {
+                        OwnerRun1D run;
+                        run.owner     = owner;
+                        run.total_len = seg_len;
+                        run.segs.emplace_back(seg);
+                        runs.emplace_back(std::move(run));
+                    }
+                    prev_pt = next_pt;
+                }
             }
         }
-        return 2;
+        if (runs.empty())
+            return;
+
+        merge_adjacent_runs_1d(runs, is_loop);
+        if (runs.size() == 1) {
+            const int dom_idx = runs[0].owner;
+            if (dom_idx >= 0) {
+                const int slot = ds.entries[size_t(dom_idx)].target_slot;
+                if (slot >= 0 && slot < int(out_by_slot.size()))
+                    out_by_slot[size_t(slot)]->entities.push_back(orig_entity->clone());
+            }
+            return;
+        }
+
+        // 1D short-fragment & A-B-A dash absorption so thin B slivers inside A never survive.
+        const double aba_max_len  = double(scale_(is_outer ? 0.50 : 3.00));
+        const double stub_max_len = double(scale_(is_outer ? 0.50 : 0.80));
+        while (runs.size() >= 2) {
+            bool changed = false;
+            const size_t n = runs.size();
+
+            // Priority 1: absorb any A - B(short) - A sandwich back into A.
+            for (size_t i = 0; i < n; ++i) {
+                if (! is_loop && (i == 0 || i + 1 == n))
+                    continue;
+                const size_t prev_i = (i + n - 1) % n;
+                const size_t next_i = (i + 1) % n;
+                if (runs[prev_i].owner == runs[next_i].owner && runs[i].total_len < aba_max_len) {
+                    runs[i].owner = runs[prev_i].owner;
+                    merge_adjacent_runs_1d(runs, is_loop);
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed)
+                continue;
+
+            // Priority 2: absorb ultra-short dangling stubs into the longer adjacent run.
+            for (size_t i = 0; i < n; ++i) {
+                if (runs[i].total_len >= stub_max_len)
+                    continue;
+                int new_owner = runs[i].owner;
+                if (is_loop) {
+                    const size_t prev_i = (i + n - 1) % n;
+                    const size_t next_i = (i + 1) % n;
+                    new_owner = (runs[prev_i].total_len >= runs[next_i].total_len) ? runs[prev_i].owner : runs[next_i].owner;
+                } else if (i == 0) {
+                    new_owner = runs[1].owner;
+                } else if (i + 1 == n) {
+                    new_owner = runs[n - 2].owner;
+                } else {
+                    new_owner = (runs[i - 1].total_len >= runs[i + 1].total_len) ? runs[i - 1].owner : runs[i + 1].owner;
+                }
+                if (new_owner != runs[i].owner) {
+                    runs[i].owner = new_owner;
+                    merge_adjacent_runs_1d(runs, is_loop);
+                    changed = true;
+                    break;
+                }
+            }
+            if (! changed)
+                break;
+        }
+
+        if (runs.size() == 1) {
+            const int dom_idx = runs[0].owner;
+            if (dom_idx >= 0) {
+                const int slot = ds.entries[size_t(dom_idx)].target_slot;
+                if (slot >= 0 && slot < int(out_by_slot.size()))
+                    out_by_slot[size_t(slot)]->entities.push_back(orig_entity->clone());
+            }
+            return;
+        }
+
+        // Angle-independent 1D arc-length trim ONLY at cross-owner transitions:
+        //   Wall 0: 0.04 mm per side (0.08 mm exact total centerline gap regardless of seam angle)
+        //   Wall 1+: 0.02 mm per side (0.04 mm exact total centerline gap regardless of seam angle)
+        const double trim_dist = double(scale_(is_outer ? 0.04 : 0.02));
+        const double min_emit  = double(scale_(0.05));
+
+        for (size_t ri = 0; ri < runs.size(); ++ri) {
+            const OwnerRun1D &run = runs[ri];
+            if (run.owner < 0 || run.segs.empty())
+                continue;
+            const int slot = ds.entries[size_t(run.owner)].target_slot;
+            if (slot < 0 || slot >= int(out_by_slot.size()))
+                continue;
+
+            ExtrusionPaths raw_paths;
+            for (const SubSeg1D &seg : run.segs) {
+                if (! raw_paths.empty() &&
+                    paths_can_coalesce(raw_paths.back(), subpaths[seg.subpath_idx]) &&
+                    same_point_approx(raw_paths.back().last_point(), seg.a)) {
+                    raw_paths.back().polyline.points.push_back(seg.b);
+                } else {
+                    Polyline pl;
+                    pl.points.push_back(seg.a);
+                    pl.points.push_back(seg.b);
+                    ExtrusionPath ep(std::move(pl), subpaths[seg.subpath_idx]);
+                    if (ep.inset_idx < 0 && fallback_inset >= 0)
+                        ep.inset_idx = fallback_inset;
+                    raw_paths.emplace_back(std::move(ep));
+                }
+            }
+
+            const bool trim_s = is_loop || (ri > 0);
+            const bool trim_e = is_loop || (ri + 1 < runs.size());
+            if (trim_s)
+                trim_paths_front(raw_paths, trim_dist);
+            if (trim_e)
+                trim_paths_back(raw_paths, trim_dist);
+
+            double final_len = 0.0;
+            for (const ExtrusionPath &ep : raw_paths)
+                final_len += ep.polyline.length();
+            if (raw_paths.empty() || final_len <= min_emit)
+                continue;
+
+            if (raw_paths.size() == 1) {
+                out_by_slot[size_t(slot)]->entities.push_back(new ExtrusionPath(std::move(raw_paths.front())));
+            } else {
+                ExtrusionMultiPath *mp = new ExtrusionMultiPath(std::move(raw_paths));
+                if (mp->inset_idx < 0 && fallback_inset >= 0)
+                    mp->inset_idx = fallback_inset;
+                out_by_slot[size_t(slot)]->entities.push_back(mp);
+            }
+        }
     };
 
     for (const ExtrusionEntity *entity : src.entities) {
         if (const ExtrusionEntityCollection *sub_coll = dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
-            auto *child = new ExtrusionEntityCollection();
-            child->no_sort = sub_coll->no_sort;
-            partition_silhouette_extrusions(*sub_coll, outer_keep, outer_bb, inner_keep, inner_bb, use_inner_for_all, *child);
-            if (child->empty())
-                delete child;
-            else
-                dst.entities.push_back(child);
+            std::vector<ExtrusionEntityCollection *> child_cols(out_by_slot.size(), nullptr);
+            for (size_t s = 0; s < out_by_slot.size(); ++s) {
+                child_cols[s]          = new ExtrusionEntityCollection();
+                child_cols[s]->no_sort = sub_coll->no_sort;
+            }
+            partition_cluster_extrusions_1d(*sub_coll, outer_ds, inner_ds, use_inner_for_all, child_cols);
+            for (size_t s = 0; s < out_by_slot.size(); ++s) {
+                if (child_cols[s]->empty())
+                    delete child_cols[s];
+                else
+                    out_by_slot[s]->entities.push_back(child_cols[s]);
+            }
             continue;
         }
 
-        const bool is_outer         = ! use_inner_for_all && entity_is_outer_wall(entity);
-        const ExPolygons  &keep_ex  = is_outer ? outer_keep : inner_keep;
-        const BoundingBox &keep_bb  = is_outer ? outer_bb   : inner_bb;
+        const bool               is_outer = ! use_inner_for_all && entity_is_outer_wall(entity);
+        const ClusterDomainSet  &ds       = is_outer ? outer_ds : inner_ds;
 
         if (const ExtrusionLoop *loop = dynamic_cast<const ExtrusionLoop *>(entity)) {
-            if (loop->paths.empty() || loop->polygon().points.size() < 2)
-                continue;
-            if (! get_extents(loop->polygon()).overlap(keep_bb))
-                continue;
-            ExtrusionEntitiesPtr replacement;
-            const int status = clip_subpaths(loop->paths, loop->inset_idx, keep_ex, keep_bb, replacement);
-            if (status == 1)
-                dst.entities.push_back(loop->clone());
-            else if (status == 2 && ! replacement.empty())
-                dst.append(std::move(replacement));
+            if (! loop->paths.empty())
+                split_entity_1d(entity, loop->paths, loop->inset_idx, true, is_outer, ds);
         } else if (const ExtrusionMultiPath *mp = dynamic_cast<const ExtrusionMultiPath *>(entity)) {
-            if (mp->paths.empty())
-                continue;
-            ExtrusionEntitiesPtr replacement;
-            const int status = clip_subpaths(mp->paths, mp->inset_idx, keep_ex, keep_bb, replacement);
-            if (status == 1)
-                dst.entities.push_back(mp->clone());
-            else if (status == 2 && ! replacement.empty())
-                dst.append(std::move(replacement));
+            if (! mp->paths.empty())
+                split_entity_1d(entity, mp->paths, mp->inset_idx, false, is_outer, ds);
         } else if (const ExtrusionPath *path = dynamic_cast<const ExtrusionPath *>(entity)) {
-            if (path->polyline.points.size() < 2 || ! get_extents(path->polyline).overlap(keep_bb))
-                continue;
-            const double orig_len = path->polyline.length();
-            if (orig_len <= min_piece_len || keep_ex.empty())
-                continue;
-            Polylines pls = intersection_pl(Polylines { path->polyline }, keep_ex);
-            double kept_len = 0.;
-            for (const Polyline &pl : pls)
-                if (pl.points.size() >= 2)
-                    kept_len += pl.length();
-            if (kept_len <= min_piece_len)
-                continue;
-            if (kept_len >= orig_len - no_clip_tol) {
-                dst.entities.push_back(path->clone());
-            } else {
-                for (const Polyline &pl : pls)
-                    if (pl.points.size() >= 2 && pl.length() > min_piece_len)
-                        dst.entities.push_back(new ExtrusionPath(pl, *path));
+            if (path->polyline.points.size() >= 2) {
+                ExtrusionPaths single { *path };
+                split_entity_1d(entity, single, path->inset_idx, path->is_closed(), is_outer, ds);
             }
         }
     }
@@ -600,30 +968,45 @@ void LayerRegion::make_perimeters_for_silhouette_cluster(Layer &layer, const std
         const ExPolygons u_fill_cavity = to_expolygons(u_fill_surfaces.surfaces);
         const ExPolygons u_inner       = u_fill_cavity.empty() ? ExPolygons{} : offset_ex(u_fill_cavity, -float(scale_(0.15)));
 
+        // Build cluster-wide 1D domain sets across all members of this cluster (with target_slot = -1
+        // for members belonging to other perimeter sub_groups so walls are never duplicated).
+        ClusterDomainSet outer_ds, inner_ds;
+        ExPolygons all_outer_seam, all_inner_seam;
+        std::vector<int> region_slot(layer.regions().size(), -1);
+        std::vector<ExtrusionEntityCollection *> grp_perim_out(grp.size(), nullptr);
+        std::vector<ExtrusionEntityCollection *> grp_thin_out(grp.size(), nullptr);
+        for (size_t gi = 0; gi < grp.size(); ++gi) {
+            LayerRegion *layerm = layer.regions()[size_t(grp[gi])];
+            region_slot[size_t(grp[gi])] = int(gi);
+            grp_perim_out[gi] = &layerm->perimeters;
+            grp_thin_out[gi]  = &layerm->thin_fills;
+        }
+        for (const LayerInterlockingDelta::SilhouettePartition &p : delta.partitions) {
+            if (p.cluster_id != rep_part->cluster_id)
+                continue;
+            const int slot = (p.region_index >= 0 && size_t(p.region_index) < region_slot.size()) ?
+                region_slot[size_t(p.region_index)] : -1;
+            if (! p.outer_clip_domain.empty())
+                outer_ds.entries.push_back(ClusterDomainEntry { slot, p.outer_clip_domain, {}, {} });
+            if (! p.inner_clip_domain.empty())
+                inner_ds.entries.push_back(ClusterDomainEntry { slot, p.inner_clip_domain, {}, {} });
+            if (! p.base_seam_line.empty())
+                expolygons_append(all_outer_seam, p.base_seam_line);
+            if (! p.shifted_seam_line.empty())
+                expolygons_append(all_inner_seam, p.shifted_seam_line);
+        }
+        build_cluster_domain_set(outer_ds, all_outer_seam);
+        build_cluster_domain_set(inner_ds, all_inner_seam);
+
+        partition_cluster_extrusions_1d(u_perimeters, outer_ds, inner_ds, false, grp_perim_out);
+        if (! u_thin_fills.entities.empty())
+            partition_cluster_extrusions_1d(u_thin_fills, outer_ds, inner_ds, true, grp_thin_out);
+
         for (int r_idx : grp) {
             LayerRegion *layerm = layer.regions()[size_t(r_idx)];
             LayerInterlockingDelta::SilhouettePartition *part = delta.find_partition_mut(r_idx);
             if (part == nullptr)
                 continue;
-
-            const BoundingBox outer_bb = part->outer_clip_domain.empty() ? BoundingBox() : get_extents(part->outer_clip_domain);
-            const BoundingBox inner_bb = part->inner_clip_domain.empty() ? BoundingBox() : get_extents(part->inner_clip_domain);
-
-            ExtrusionEntityCollection part_perimeters;
-            part_perimeters.no_sort = u_perimeters.no_sort;
-            partition_silhouette_extrusions(
-                u_perimeters, part->outer_clip_domain, outer_bb,
-                part->inner_clip_domain, inner_bb, false, part_perimeters);
-            layerm->perimeters.append(std::move(part_perimeters.entities));
-
-            if (! u_thin_fills.entities.empty()) {
-                ExtrusionEntityCollection part_thin;
-                part_thin.no_sort = u_thin_fills.no_sort;
-                partition_silhouette_extrusions(
-                    u_thin_fills, part->inner_clip_domain, inner_bb,
-                    part->inner_clip_domain, inner_bb, true, part_thin);
-                layerm->thin_fills.append(std::move(part_thin.entities));
-            }
 
             if (! part->fill_domain.empty()) {
                 for (size_t st = 0; st < size_t(stCount); ++st) {
@@ -648,17 +1031,21 @@ void LayerRegion::make_perimeters_for_silhouette_cluster(Layer &layer, const std
             if (! u_fill_cavity.empty() && ! part->shifted_seam_line.empty()) {
                 const double sparse_w = std::max(0.40, double(layerm->flow(frInfill).width()));
                 const double solid_w  = std::max(0.40, double(layerm->flow(frSolidInfill).width()));
-                const coord_t r_sparse = coord_t(scale_(0.5 * sparse_w + 0.28));
+                const coord_t r_sparse = coord_t(scale_(0.5 * sparse_w + 0.22));
                 const coord_t r_solid  = coord_t(scale_(0.5 * solid_w + 0.10));
 
-                const ExPolygons other_fill = diff_ex(u_fill_cavity, part->fill_domain);
-                if (! other_fill.empty()) {
-                    part->fill_overlap_sparse = intersection_ex(offset_ex(part->shifted_seam_line, float(r_sparse)), other_fill);
-                    part->fill_overlap_solid  = intersection_ex(offset_ex(part->shifted_seam_line, float(r_solid)), other_fill);
-                }
+                // Two-sided overlap band across shifted_seam_line (clipped to u_fill_cavity)
+                // so group_fills() bridges ApplySafetyOffset micro-slits cleanly without islands.
+                part->fill_overlap_sparse = intersection_ex(
+                    offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.08)))),
+                    u_fill_cavity);
+                part->fill_overlap_solid  = intersection_ex(
+                    offset_ex(part->shifted_seam_line, float(r_solid + coord_t(scale_(0.08)))),
+                    u_fill_cavity);
+
                 if (! u_inner.empty()) {
                     ExPolygons na = intersection_ex(
-                        offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.30)))),
+                        offset_ex(part->shifted_seam_line, float(r_sparse + coord_t(scale_(0.25)))),
                         u_inner);
                     expolygons_append(delta.no_anchor_zones, std::move(na));
                 }

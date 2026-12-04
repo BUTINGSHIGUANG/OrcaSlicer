@@ -219,12 +219,24 @@ struct PairContactRecord
     ExPolygons   raw_contact;
 };
 
+struct ColumnShiftRequest
+{
+    size_t              body_a_idx { 0 };
+    size_t              body_b_idx { 0 };
+    size_t              layer_a { 0 };
+    size_t              layer_b { 0 };
+    ColumnLayerNode     node;
+    PairParticipantMeta meta_a;
+    PairParticipantMeta meta_b;
+    ExPolygons          m_z;
+};
+
 struct WorldSliceContext
 {
-    std::vector<BodyLayerKey>          nodes;
-    std::map<BodyLayerKey, size_t>     node_pos;
-    std::vector<PairContactRecord>     pair_contacts;
-    std::vector<CandidateShiftTransfer> transfers;
+    std::vector<BodyLayerKey>       nodes;
+    std::map<BodyLayerKey, size_t>  node_pos;
+    std::vector<PairContactRecord>  pair_contacts;
+    std::vector<ColumnShiftRequest> shift_requests;
 };
 
 size_t ensure_node(WorldSliceContext &ctx, const BodyLayerKey &key)
@@ -446,14 +458,18 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     meta_b.outer_line_width = region_flow_width(lb, body_b, frExternalPerimeter);
                     meta_b.inner_line_width = region_flow_width(lb, body_b, frPerimeter);
 
-                    CandidateShiftTransfer tr = plan_column_shift(
-                        slices_a_all[m_idx], slices_b_all[m_idx],
-                        u_closed_all[m_idx], mz_cache[m_idx],
-                        node, meta_a, meta_b, settings);
-
-                    if (! tr.transfer_core.empty()) {
+                    if (! mz_cache[m_idx].empty() && node.seam_span_mm >= 1.0) {
                         const long long zb = z_bucket_key(0.5 * (la.print_z + lb.print_z));
-                        z_buckets[zb].transfers.emplace_back(std::move(tr));
+                        ColumnShiftRequest req;
+                        req.body_a_idx = first;
+                        req.body_b_idx = second;
+                        req.layer_a    = node.layer_a;
+                        req.layer_b    = node.layer_b;
+                        req.node       = node;
+                        req.meta_a     = meta_a;
+                        req.meta_b     = meta_b;
+                        req.m_z        = mz_cache[m_idx];
+                        z_buckets[zb].shift_requests.emplace_back(std::move(req));
                     }
                 }
             }
@@ -598,11 +614,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     junction_conflict = union_ex(junction_conflict);
             }
 
-            // Apply smooth column shifts with strict mutual exclusivity so Union(D_m^(1)) == U_C.
+            // Apply smooth column shifts directly on gap-free base_domains so no CAD moat is trapped.
             ExPolygons claimed_transfers;
-            for (const CandidateShiftTransfer &tr : ctx.transfers) {
-                const BodyLayerKey ka(tr.body_a_idx, tr.layer_a);
-                const BodyLayerKey kb(tr.body_b_idx, tr.layer_b);
+            for (const ColumnShiftRequest &req : ctx.shift_requests) {
+                const BodyLayerKey ka(req.body_a_idx, req.layer_a);
+                const BodyLayerKey kb(req.body_b_idx, req.layer_b);
                 auto it_ga = ctx.node_pos.find(ka);
                 auto it_gb = ctx.node_pos.find(kb);
                 if (it_ga == ctx.node_pos.end() || it_gb == ctx.node_pos.end())
@@ -610,11 +626,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 if (find_root(it_ga->second) != comp_root)
                     continue;
 
-                const size_t owner_m = global_to_local.at(tr.a_owns ? it_ga->second : it_gb->second);
-                const size_t recv_m  = global_to_local.at(tr.a_owns ? it_gb->second : it_ga->second);
+                const size_t ma = global_to_local.at(it_ga->second);
+                const size_t mb = global_to_local.at(it_gb->second);
+
+                CandidateShiftTransfer tr = plan_column_shift(
+                    base_domains[ma], base_domains[mb],
+                    u_closed, req.m_z,
+                    req.node, req.meta_a, req.meta_b, settings);
+                if (tr.transfer_core.empty())
+                    continue;
+
+                const size_t owner_m = tr.a_owns ? ma : mb;
+                const size_t recv_m  = tr.a_owns ? mb : ma;
                 const coord_t min_w  = std::max(member_w0[owner_m], member_w0[recv_m]);
 
-                ExPolygons T = tr.transfer_core;
+                ExPolygons T = std::move(tr.transfer_core);
                 if (! junction_conflict.empty() && ! T.empty())
                     T = diff_ex(T, junction_conflict);
                 if (! claimed_transfers.empty() && ! T.empty())
@@ -627,12 +653,36 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
 
                 shifted_domains[recv_m]  = diff_ex(shifted_domains[recv_m], T);
                 shifted_domains[owner_m] = union_ex(shifted_domains[owner_m], T);
-                append_expolygons_union(claimed_transfers, std::move(T));
+                append_expolygons_union(claimed_transfers, T);
+
+                // Post-transfer moat absorber: absorb any sub-0.44mm thin sliver of recv_m
+                // trapped near the contact zone and touching owner_m directly into owner_m.
+                ExPolygons seam_nb = T;
+                seam_nb.push_back(req.node.zone);
+                seam_nb            = union_ex(seam_nb);
+                ExPolygons near_recv = intersection_ex(shifted_domains[recv_m], offset_ex(seam_nb, float(scale_(0.40))));
+                if (! near_recv.empty()) {
+                    ExPolygons slivers = diff_ex(near_recv, opening_ex(shifted_domains[recv_m], float(scale_(0.22))));
+                    if (! slivers.empty()) {
+                        const ExPolygons owner_touch = offset_ex(shifted_domains[owner_m], float(scale_(0.05)));
+                        ExPolygons       absorb;
+                        for (ExPolygon &sliver : slivers) {
+                            if (! intersection_ex(sliver, owner_touch).empty() &&
+                                area(sliver) < double(scale_(2.0)) * double(scale_(2.0)))
+                                absorb.emplace_back(std::move(sliver));
+                        }
+                        if (! absorb.empty()) {
+                            absorb                   = union_ex(absorb);
+                            shifted_domains[recv_m]  = diff_ex(shifted_domains[recv_m], absorb);
+                            shifted_domains[owner_m] = union_ex(shifted_domains[owner_m], absorb);
+                            append_expolygons_union(claimed_transfers, std::move(absorb));
+                        }
+                    }
+                }
                 ++shift_count;
             }
 
             const BoundingBox cluster_world_bb = get_extents(u_closed);
-            const ExPolygons  u_expand         = offset_ex(u_closed, float(scale_(0.50)));
             const ExPolygons  corridor_cover   = claimed_transfers.empty() ?
                 intersection_ex(offset_ex(cluster_contacts, float(scale_(0.80))), u_closed) :
                 intersection_ex(offset_ex(union_ex(claimed_transfers, cluster_contacts), float(scale_(0.80))), u_closed);
@@ -649,14 +699,6 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 const ExPolygons other_base    = diff_ex(u_closed, base_domains[m]);
                 const ExPolygons other_shifted = diff_ex(u_closed, shifted_domains[m]);
 
-                const coord_t cut_outer = std::max<coord_t>(coord_t(scale_(0.10)), coord_t(std::llround(0.375 * double(member_w0[m]))));
-                const coord_t cut_inner = std::max<coord_t>(coord_t(scale_(0.04)), coord_t(std::llround(0.120 * double(member_w1[m]))));
-
-                ExPolygons outer_keep = other_base.empty() ? u_expand :
-                    diff_ex(offset_ex(base_domains[m], float(scale_(0.50))), offset_ex(other_base, float(cut_outer)));
-                ExPolygons inner_keep = other_shifted.empty() ? u_expand :
-                    diff_ex(offset_ex(shifted_domains[m], float(scale_(0.50))), offset_ex(other_shifted, float(cut_inner)));
-
                 ExPolygons base_seam = other_base.empty() ? ExPolygons{} :
                     intersection_ex(offset_ex(base_domains[m], float(scale_(0.08))), offset_ex(other_base, float(scale_(0.08))));
                 ExPolygons shifted_seam = other_shifted.empty() ? ExPolygons{} :
@@ -667,9 +709,10 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 part.cluster_id             = local_cluster_id;
                 part.combined_silhouette    = u_closed;
                 part.non_contact_slices     = member_non_contact[m];
-                part.outer_clip_domain      = std::move(outer_keep);
-                part.inner_clip_domain      = std::move(inner_keep);
+                part.outer_clip_domain      = base_domains[m];
+                part.inner_clip_domain      = shifted_domains[m];
                 part.fill_domain            = shifted_domains[m];
+                part.base_seam_line         = base_seam;
                 part.shifted_seam_line      = shifted_seam;
                 part.shared_infill_bbox     = cluster_world_bb;
                 part.has_shared_infill_bbox = cluster_world_bb.defined;
@@ -680,6 +723,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 translate(part.outer_clip_domain, inv_shift);
                 translate(part.inner_clip_domain, inv_shift);
                 translate(part.fill_domain, inv_shift);
+                translate(part.base_seam_line, inv_shift);
                 translate(part.shifted_seam_line, inv_shift);
                 if (part.has_shared_infill_bbox)
                     part.shared_infill_bbox.translate(inv_shift);
@@ -695,9 +739,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 if (settings.weld_boost) {
                     ExPolygons weld_loc;
                     if (! base_seam.empty())
-                        expolygons_append(weld_loc, offset_ex(base_seam, float(scale_(1.00))));
+                        expolygons_append(weld_loc, offset_ex(base_seam, float(scale_(0.85))));
                     if (! shifted_seam.empty())
-                        expolygons_append(weld_loc, offset_ex(shifted_seam, float(scale_(1.20))));
+                        expolygons_append(weld_loc, offset_ex(shifted_seam, float(scale_(1.00))));
+                    if (! claimed_transfers.empty())
+                        expolygons_append(weld_loc, offset_ex(claimed_transfers, float(scale_(0.40))));
                     if (! weld_loc.empty()) {
                         weld_loc = intersection_ex(union_ex(weld_loc), u_closed);
                         if (! weld_loc.empty()) {
