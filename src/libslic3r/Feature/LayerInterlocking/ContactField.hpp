@@ -44,6 +44,16 @@ ExPolygons compute_local_z_safe_mask(size_t                         layer_idx,
                                      int                            bottom_layers,
                                      coord_t                        window_pad);
 
+// Check whether the first inner wall (Wall 1, or fill cavity when wall_loops <= 1) of `u_closed`
+// forms a continuous connected passage directly across `zone` linking both `slices_a` and `slices_b`.
+// Mirrors PerimeterGenerator::process_classic() Loop 0 (-outer_half_w) -> Loop 1 (-inner_pass_erode).
+bool contact_zone_connects_inner_walls(const ExPolygons &slices_a,
+                                       const ExPolygons &slices_b,
+                                       const ExPolygons &u_closed,
+                                       const ExPolygon  &zone,
+                                       coord_t           outer_half_w,
+                                       coord_t           inner_pass_erode);
+
 // Measure local material depths D_A, D_B, total seam wall thickness T_total, curved seam span,
 // and directed distance-field normal n_{A->B} without any PCA / bounding-box axis fitting.
 ContactMetrics measure_contact_zone(const ExPolygons &slices_a,

@@ -27,6 +27,7 @@ struct PairParticipantMeta
     int     region_index { -1 };
     coord_t outer_line_width { 0 };
     coord_t inner_line_width { 0 };
+    coord_t inner_pass_erode { 0 };
 };
 
 // V3 pairwise smooth shift transfer in world coordinates prior to cluster resolution.

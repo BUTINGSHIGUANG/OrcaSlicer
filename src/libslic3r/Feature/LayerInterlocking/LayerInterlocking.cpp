@@ -141,6 +141,29 @@ coord_t region_flow_width(const Layer &layer, const Body &body, FlowRole role)
     return coord_t(scale_(mm));
 }
 
+coord_t region_inner_pass_erode(const Layer &layer, const Body &body)
+{
+    if (! body_has_layer_region(body, layer))
+        return coord_t(scale_(0.50));
+    try {
+        const LayerRegion       *lr         = layer.get_region(body.region_index);
+        const PrintRegionConfig &rc         = lr->region().config();
+        const Flow               ext_flow   = lr->flow(frExternalPerimeter);
+        const Flow               inner_flow = lr->flow(frPerimeter);
+        const coord_t            ext_sp     = ext_flow.scaled_spacing();
+        const coord_t            inner_sp   = inner_flow.scaled_spacing();
+        if (rc.wall_loops.value <= 1)
+            return std::max<coord_t>(coord_t(scale_(0.20)), ext_sp / 2);
+        const coord_t ext_sp2 = (rc.precise_outer_wall.value && rc.wall_sequence.value == WallSequence::InnerOuter) ?
+            scaled<coord_t>(0.5f * (ext_flow.width() + inner_flow.width())) :
+            scaled<coord_t>(0.5f * (ext_flow.spacing() + inner_flow.spacing()));
+        const coord_t min_sp = coord_t(double(inner_sp) * (1.0 - INSET_OVERLAP_TOLERANCE));
+        return std::max<coord_t>(coord_t(scale_(0.35)), ext_sp2 + min_sp / 2);
+    } catch (const std::exception &) {
+        return coord_t(scale_(0.50));
+    }
+}
+
 int body_shell_layers(const Body &body, const Layer &layer, bool top)
 {
     if (! body_has_layer_region(body, layer))
@@ -394,8 +417,32 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 fields[m_idx] = build_pair_layer_field(slices_a_all[m_idx], slices_b_all[m_idx], contact_distance);
                 if (! fields[m_idx].valid)
                     continue;
+                // Keep full closed union for adjacent layers' M_Z visibility check even if this layer's
+                // contact zones fail inner-wall connectivity.
                 u_closed_all[m_idx] = fields[m_idx].u_closed;
-                any_contact         = true;
+
+                const coord_t outer_half_w = std::max(
+                    region_flow_width(la, body_a, frExternalPerimeter),
+                    region_flow_width(lb, body_b, frExternalPerimeter)) / 2;
+                const coord_t inner_pass_erode = std::max(
+                    region_inner_pass_erode(la, body_a),
+                    region_inner_pass_erode(lb, body_b));
+                ExPolygons connected_zones;
+                connected_zones.reserve(fields[m_idx].raw_contact.size());
+                for (const ExPolygon &zone : fields[m_idx].raw_contact) {
+                    if (contact_zone_connects_inner_walls(
+                            slices_a_all[m_idx], slices_b_all[m_idx], fields[m_idx].u_closed,
+                            zone, outer_half_w, inner_pass_erode))
+                        connected_zones.push_back(zone);
+                }
+                if (connected_zones.empty()) {
+                    fields[m_idx].raw_contact.clear();
+                    fields[m_idx].valid = false;
+                    continue;
+                }
+                fields[m_idx].raw_contact  = std::move(connected_zones);
+                fields[m_idx].contact_bbox = get_extents(fields[m_idx].raw_contact);
+                any_contact                = true;
 
                 const long long zb  = z_bucket_key(0.5 * (la.print_z + lb.print_z));
                 WorldSliceContext &ctx = z_buckets[zb];
@@ -451,12 +498,14 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     meta_a.region_index     = body_a.region_index;
                     meta_a.outer_line_width = region_flow_width(la, body_a, frExternalPerimeter);
                     meta_a.inner_line_width = region_flow_width(la, body_a, frPerimeter);
+                    meta_a.inner_pass_erode = region_inner_pass_erode(la, body_a);
 
                     PairParticipantMeta meta_b;
                     meta_b.body_idx         = second;
                     meta_b.region_index     = body_b.region_index;
                     meta_b.outer_line_width = region_flow_width(lb, body_b, frExternalPerimeter);
                     meta_b.inner_line_width = region_flow_width(lb, body_b, frPerimeter);
+                    meta_b.inner_pass_erode = region_inner_pass_erode(lb, body_b);
 
                     if (! mz_cache[m_idx].empty() && node.seam_span_mm >= 1.0) {
                         const long long zb = z_bucket_key(0.5 * (la.print_z + lb.print_z));

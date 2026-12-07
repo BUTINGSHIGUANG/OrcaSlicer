@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "ClipperUtils.hpp"
+#include "ContactField.hpp"
 
 namespace Slic3r {
 namespace LayerInterlocking {
@@ -95,6 +96,15 @@ CandidateShiftTransfer plan_column_shift(const ExPolygons          &slices_a,
     ExPolygons  local_win = offset_ex(node.zone, win_pad);
     ExPolygons  u_local   = intersection_ex(u_closed, local_win);
     if (u_local.empty())
+        return out;
+
+    const coord_t outer_half_w = std::max<coord_t>(
+        coord_t(scale_(0.20)),
+        std::max(meta_a.outer_line_width, meta_b.outer_line_width) / 2);
+    coord_t inner_pass_erode = std::max(meta_a.inner_pass_erode, meta_b.inner_pass_erode);
+    if (inner_pass_erode <= 0)
+        inner_pass_erode = std::max<coord_t>(coord_t(scale_(0.40)), std::max(meta_a.inner_line_width, meta_b.inner_line_width));
+    if (! contact_zone_connects_inner_walls(slices_a, slices_b, u_local, node.zone, outer_half_w, inner_pass_erode))
         return out;
 
     // Wall 0 exterior is kept 100% locked via base_domains (outer_clip_domain), while m_z

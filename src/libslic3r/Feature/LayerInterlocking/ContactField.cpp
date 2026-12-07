@@ -299,5 +299,54 @@ std::vector<ExPolygons> compute_disjoint_base_partition(const std::vector<ExPoly
     return base;
 }
 
+bool contact_zone_connects_inner_walls(const ExPolygons &slices_a,
+                                       const ExPolygons &slices_b,
+                                       const ExPolygons &u_closed,
+                                       const ExPolygon  &zone,
+                                       coord_t           outer_half_w,
+                                       coord_t           inner_pass_erode)
+{
+    if (slices_a.empty() || slices_b.empty() || u_closed.empty() || zone.contour.points.empty())
+        return false;
+
+    const coord_t r_outer = std::max<coord_t>(1, outer_half_w);
+    const coord_t r_inner = std::max<coord_t>(1, inner_pass_erode);
+    const coord_t r_total = r_outer + r_inner;
+
+    // Generous clipping window so artificial window cuts never erode into the probe area.
+    const ExPolygons clip_win = offset_ex(zone, float(2 * r_total + coord_t(scale_(1.5))));
+    const ExPolygons u_local  = intersection_ex(u_closed, clip_win);
+    if (u_local.empty())
+        return false;
+
+    // Exact two-step erosion mirroring PerimeterGenerator::process_classic() Loop 0 -> Loop 1.
+    const ExPolygons last_0 = offset_ex(u_local, -float(r_outer));
+    if (last_0.empty())
+        return false;
+    const ExPolygons iw_core = offset_ex(last_0, -float(r_inner));
+    if (iw_core.empty())
+        return false;
+
+    const ExPolygons probe_win = offset_ex(zone, float(r_total + coord_t(scale_(0.60))));
+    const ExPolygons iw_near   = intersection_ex(iw_core, probe_win);
+    if (iw_near.empty())
+        return false;
+
+    const ExPolygons local_a     = intersection_ex(slices_a, probe_win);
+    const ExPolygons local_b_raw = intersection_ex(slices_b, probe_win);
+    const ExPolygons local_b     = local_a.empty() ? local_b_raw : diff_ex(local_b_raw, local_a);
+    if (local_a.empty() || local_b.empty())
+        return false;
+
+    const ExPolygons zone_touch = offset_ex(zone, float(scale_(0.08)));
+    for (const ExPolygon &comp : iw_near) {
+        if (! intersection_ex(comp, zone_touch).empty() &&
+            ! intersection_ex(comp, local_a).empty() &&
+            ! intersection_ex(comp, local_b).empty())
+            return true;
+    }
+    return false;
+}
+
 } // namespace LayerInterlocking
 } // namespace Slic3r
