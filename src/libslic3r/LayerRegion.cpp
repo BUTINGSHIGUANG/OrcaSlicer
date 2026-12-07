@@ -1477,9 +1477,7 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         // scaling an area requires two calls!
         double min_area = scale_(scale_(this->region().config().minimum_sparse_infill_area.value));
         const LayerInterlockingDelta::SilhouettePartition *part =
-            this->layer()->object()->print()->config().layer_interlocking_preserve_softness.value ?
-            this->layer()->layer_interlocking.find_partition(this->region().print_object_region_id()) :
-            nullptr;
+            this->layer()->layer_interlocking.find_partition(this->region().print_object_region_id());
         const bool guard_cluster_sparse = (part != nullptr && part->combined_area_scaled2 > min_area);
         BoundingBox part_bb;
         if (guard_cluster_sparse)

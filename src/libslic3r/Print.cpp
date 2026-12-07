@@ -755,8 +755,6 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "layer_interlocking_distance"
             || opt_key == "layer_interlocking_extension"
             || opt_key == "layer_interlocking_layer_count"
-            || opt_key == "layer_interlocking_preserve_softness"
-            || opt_key == "layer_interlocking_narrow_cadence"
             || opt_key == "layer_interlocking_weld_boost"
             || opt_key == "layer_interlocking_participate") {
             osteps.emplace_back(posSlice);

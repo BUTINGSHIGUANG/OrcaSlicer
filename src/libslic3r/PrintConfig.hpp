@@ -1377,8 +1377,6 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              layer_interlocking_distance))
     ((ConfigOptionFloat,              layer_interlocking_extension))
     ((ConfigOptionInt,                layer_interlocking_layer_count))
-    ((ConfigOptionBool,               layer_interlocking_preserve_softness))
-    ((ConfigOptionInt,                layer_interlocking_narrow_cadence))
     ((ConfigOptionBool,               layer_interlocking_weld_boost))
     ((ConfigOptionPercent,            layer_interlocking_weld_speed_pct))
     ((ConfigOptionPercent,            layer_interlocking_weld_flow_pct))

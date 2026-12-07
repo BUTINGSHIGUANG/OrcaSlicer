@@ -963,8 +963,6 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("layer_interlocking_distance", use_layer_interlocking);
     toggle_line("layer_interlocking_extension", use_layer_interlocking);
     toggle_line("layer_interlocking_layer_count", use_layer_interlocking);
-    toggle_line("layer_interlocking_preserve_softness", use_layer_interlocking);
-    toggle_line("layer_interlocking_narrow_cadence", use_layer_interlocking);
     toggle_line("layer_interlocking_weld_boost", use_layer_interlocking);
     const bool use_weld_boost = use_layer_interlocking && config->has("layer_interlocking_weld_boost") && config->opt_bool("layer_interlocking_weld_boost");
     toggle_line("layer_interlocking_weld_speed_pct", use_weld_boost);

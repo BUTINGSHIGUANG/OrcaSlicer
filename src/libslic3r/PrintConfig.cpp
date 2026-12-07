@@ -3642,20 +3642,6 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Strength");
     def->set_default_value(new ConfigOptionInt(1));
 
-    def           = this->add("layer_interlocking_preserve_softness", coBool);
-    def->label    = L("Preserve TPU softness (iso-stiffness)");
-    def->tooltip  = L("Keep flexible material softness across narrow and asymmetric seams using hollow single-loop anchors, slot wall suppression, and sparse Z-periodic ribs.");
-    def->category = L("Strength");
-    def->set_default_value(new ConfigOptionBool(true));
-
-    def           = this->add("layer_interlocking_narrow_cadence", coInt);
-    def->label    = L("Narrow wall Z cadence");
-    def->tooltip  = L("Number of layers per full cycle for narrow thin-wall interlocking (e.g. 4 = A rib, buffer, B rib, buffer).");
-    def->min      = 2;
-    def->max      = 12;
-    def->category = L("Strength");
-    def->set_default_value(new ConfigOptionInt(4));
-
     def           = this->add("layer_interlocking_weld_boost", coBool);
     def->label    = L("TPU interface thermal weld boost");
     def->tooltip  = L("Modulate print speed, cooling fan, and flow rate locally around elastomer interlocking seams to improve polymer welding.");
@@ -7725,6 +7711,10 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         //BBS: this is old profile in which value is expressed as percentage.
         //But now these key-value must be absolute value.
         //Reset to default value by erasing these key to avoid parsing error.
+        opt_key = "";
+    } else if (opt_key == "layer_interlocking_preserve_softness" ||
+               opt_key == "layer_interlocking_narrow_cadence") {
+        // Retired options: silently ignore when loading older 3MF/config files.
         opt_key = "";
     } else if (opt_key == "inherits_cummulative") {
         opt_key = "inherits_group";

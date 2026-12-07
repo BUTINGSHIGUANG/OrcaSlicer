@@ -106,8 +106,6 @@ TEST_CASE("CanonicalTierPlanner V3 creates smooth rounded transfers and protects
     settings.distance          = scale_(0.5);
     settings.extension         = scale_(2.5);
     settings.layers_per_side   = 1;
-    settings.preserve_softness = true;
-    settings.narrow_cadence    = 4;
     settings.weld_boost        = true;
 
     PairParticipantMeta meta_a { 0, 0, scale_(0.42), scale_(0.45) };

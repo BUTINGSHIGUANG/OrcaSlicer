@@ -934,8 +934,7 @@ static std::vector<std::string> s_Preset_print_options {
     "minimum_sparse_infill_area", "reduce_infill_retraction","internal_solid_infill_pattern","gap_fill_target",
     // Snapmaker: contact-face layer interlocking between objects on the same plate.
     "layer_interlocking_enable", "layer_interlocking_distance", "layer_interlocking_extension",
-    "layer_interlocking_layer_count", "layer_interlocking_preserve_softness",
-    "layer_interlocking_narrow_cadence", "layer_interlocking_weld_boost",
+    "layer_interlocking_layer_count", "layer_interlocking_weld_boost",
     "layer_interlocking_weld_speed_pct", "layer_interlocking_weld_flow_pct",
     "layer_interlocking_participate",
     "ironing_type", "ironing_pattern", "ironing_flow", "ironing_speed", "ironing_spacing", "ironing_angle", "ironing_inset",

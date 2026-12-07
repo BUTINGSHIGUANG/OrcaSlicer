@@ -294,8 +294,6 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
     settings.distance          = coord_t(scale_(std::max(0., config.layer_interlocking_distance.value)));
     settings.extension         = coord_t(scale_(std::max(0., config.layer_interlocking_extension.value)));
     settings.layers_per_side   = std::max(1, config.layer_interlocking_layer_count.value);
-    settings.preserve_softness = config.layer_interlocking_preserve_softness.value;
-    settings.narrow_cadence    = std::max(2, config.layer_interlocking_narrow_cadence.value);
     settings.weld_boost        = config.layer_interlocking_weld_boost.value;
     if (settings.extension <= 0) {
         BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: extension length must be positive, skipped.";

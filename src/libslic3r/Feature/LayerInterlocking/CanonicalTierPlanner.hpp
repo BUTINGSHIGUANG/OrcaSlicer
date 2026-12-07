@@ -16,8 +16,6 @@ struct PlannerSettings
     coord_t distance { 0 };
     coord_t extension { 0 };
     int     layers_per_side { 1 };
-    bool    preserve_softness { true };
-    int     narrow_cadence { 4 };
     bool    weld_boost { true };
 };
 

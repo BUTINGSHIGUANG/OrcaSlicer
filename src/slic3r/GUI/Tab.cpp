@@ -2790,8 +2790,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("layer_interlocking_distance");
         optgroup->append_single_option_line("layer_interlocking_extension");
         optgroup->append_single_option_line("layer_interlocking_layer_count");
-        optgroup->append_single_option_line("layer_interlocking_preserve_softness");
-        optgroup->append_single_option_line("layer_interlocking_narrow_cadence");
         optgroup->append_single_option_line("layer_interlocking_weld_boost");
         optgroup->append_single_option_line("layer_interlocking_weld_speed_pct");
         optgroup->append_single_option_line("layer_interlocking_weld_flow_pct");
