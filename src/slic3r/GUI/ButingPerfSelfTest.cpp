@@ -218,11 +218,13 @@ bool wait_for_idle(Plater* plater, int timeout_ms)
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!worker.is_idle() && Clock::now() < deadline) {
         worker.process_events();
-        pump_events(20);
+        pump_events(5);
     }
-    // Deliver the finalize callbacks that were queued by the worker.
-    for (int i = 0; i < 20; ++i)
-        pump_events(10);
+    // Deliver the finalize callbacks that were queued by the worker. Keep this
+    // short: the old 20 x 10 ms loop added 200-300 ms of pure sleep to every
+    // job wait and inflated the Emboss/e.g. timings.
+    for (int i = 0; i < 6; ++i)
+        pump_events(0);
     return worker.is_idle();
 }
 
@@ -605,7 +607,7 @@ CaseOut run_case(Plater* plater, const std::string& name, const std::string& mod
         }
         bool idle = false;
         {
-            ButingPerf::Span core("selftest_core", "GLGizmoEmboss create volume job", "emboss_wait_job");
+            ButingPerf::Span core("selftest_core", "Emboss job wait orchestration", "emboss_wait_orchestration");
             idle = wait_for_idle(plater, 60000);
         }
         pump_events(200);
@@ -666,24 +668,46 @@ CaseOut run_case(Plater* plater, const std::string& name, const std::string& mod
         manager.open_gizmo(GLGizmosManager::LocalSubdivision);
         pump_events(50);
         const size_t before = volume->mesh().facets_count();
-        std::vector<uint32_t> facets;
-        facets.reserve(before);
-        for (uint32_t i = 0; i < static_cast<uint32_t>(before); ++i)
-            facets.push_back(i);
-        bool ok = false;
-        TriangleMesh subdivided;
-        {
-            ButingPerf::Span core("selftest_core", "TriangleMeshDeal::smooth_triangle_mesh_local", "local_subdivision_core");
-            subdivided = TriangleMeshDeal::smooth_triangle_mesh_local(volume->mesh(), facets, ok);
+        const indexed_triangle_set& source = volume->mesh().its;
+        CHECK_OR_RETURN(!source.indices.empty(), "empty mesh");
+
+        // Approximate a real local brush selection: pick the 5% of faces nearest
+        // to the mesh bounding-box center instead of subdividing the whole model.
+        const BoundingBoxf3 box = volume->mesh().bounding_box();
+        const Vec3f center = box.center().cast<float>();
+        std::vector<std::pair<float, uint32_t>> by_distance;
+        by_distance.reserve(source.indices.size());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(source.indices.size()); ++i) {
+            const Vec3i32& face = source.indices[i];
+            const Vec3f centroid = (source.vertices[face(0)] + source.vertices[face(1)] + source.vertices[face(2)]) / 3.0f;
+            by_distance.emplace_back((centroid - center).squaredNorm(), i);
         }
-        if (ok && subdivided.facets_count() > before) {
-            ButingPerf::Span core("selftest_core", "ModelVolume::set_mesh_preserving_init_shift", "local_subdivision_set_mesh");
-            volume->set_mesh_preserving_init_shift(std::move(subdivided));
+        const size_t selected_count = std::max<size_t>(1, by_distance.size() / 20);
+        std::partial_sort(by_distance.begin(), by_distance.begin() + selected_count, by_distance.end(),
+            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+        std::vector<uint32_t> facets;
+        facets.reserve(selected_count);
+        for (size_t i = 0; i < selected_count; ++i)
+            facets.push_back(by_distance[i].second);
+
+        bool ok = false;
+        indexed_triangle_set subdivided;
+        {
+            ButingPerf::Span core("selftest_core", "TriangleMeshDeal::smooth_triangle_mesh_local_its", "local_subdivision_core");
+            subdivided = TriangleMeshDeal::smooth_triangle_mesh_local_its(source, facets, ok);
+        }
+        if (ok && subdivided.indices.size() > before) {
+            {
+                ButingPerf::Span core("selftest_core", "ModelVolume::set_mesh_preserving_init_shift", "local_subdivision_set_mesh");
+                volume->set_mesh_preserving_init_shift(std::move(subdivided));
+            }
             plater->changed_object(0);
             pump_events(100);
         }
         out.ok = ok && volume->mesh().facets_count() > before;
-        out.reason = out.ok ? "local subdivision increased facets" : "local subdivision failed";
+        out.reason = out.ok
+            ? "local subdivision increased facets on 5% face patch"
+            : "local subdivision failed";
         out.artifact_size = volume->mesh().facets_count();
         return out;
     }

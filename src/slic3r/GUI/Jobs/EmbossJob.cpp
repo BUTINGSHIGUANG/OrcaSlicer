@@ -24,6 +24,7 @@
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp" 
+#include "slic3r/Utils/ButingPerf.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "slic3r/Utils/RaycastManager.hpp"
 
@@ -279,11 +280,13 @@ void Slic3r::GUI::Emboss::DataBase::write(ModelVolume &volume) const{
 CreateVolumeJob::CreateVolumeJob(DataCreateVolume &&input): m_input(std::move(input)){ assert(check(m_input, true)); }
 
 void CreateVolumeJob::process(Ctl &ctl) {
+    BUTING_PERF_SPAN("job_core", "CreateVolumeJob::process", "emboss_job_process");
     if (!check(m_input)) 
         throw std::runtime_error("Bad input data for EmbossCreateVolumeJob.");
     m_result = create_mesh(*m_input.base, was_canceled(ctl, *m_input.base), ctl);
 }
 void CreateVolumeJob::finalize(bool canceled, std::exception_ptr &eptr) {
+    BUTING_PERF_SPAN("job_core", "CreateVolumeJob::finalize", "emboss_job_finalize");
     if (!::finalize(canceled, eptr, *m_input.base))
         return;
     if (m_result.its.empty()) 

@@ -11765,6 +11765,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     std::vector<Preset *>     project_presets;
                     // BBS: backup & restore
                     q->skip_thumbnail_invalid = true;
+                    {
+                    BUTING_PERF_SPAN("file", "Model::read_from_archive", "load_3mf_parse");
                     model = Slic3r::Model::read_from_archive(path.string(), &config_loaded, &config_substitutions, en_3mf_file_type, strategy, &plate_data, &project_presets,
                                                              &file_version,
                                                              [this, &dlg, real_filename, &progress_percent, &file_percent, stage_percent, INPUT_FILES_RATIO, total_files, i,
@@ -11779,6 +11781,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                                                                  if (cancel)
                                                                      is_user_cancel = cancel;
                                                              });
+                    }
                     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__
                                             << boost::format(", plate_data.size %1%, project_preset.size %2%, is_bbs_3mf %3%, file_version %4% \n") % plate_data.size() %
                                                    project_presets.size() % (en_3mf_file_type == En3mfType::From_BBS) % file_version.to_string();
@@ -12535,7 +12538,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 load_auxiliary_files();
             }
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", before load_model_objects, count %1%")%model.objects.size();
-            auto loaded_idxs = load_model_objects(model.objects, is_project_file);
+            std::vector<size_t> loaded_idxs;
+            {
+                BUTING_PERF_SPAN("file", "Plater::priv::load_model_objects", "load_model_objects");
+                loaded_idxs = load_model_objects(model.objects, is_project_file);
+            }
             obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
             if (shouldInitializeAssemblyPosition)
             {
@@ -12583,7 +12590,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
             if (msg_dlg.ShowModal() == wxID_YES) { new_model->convert_multipart_object(filaments_cnt); }
         }
 
-        auto loaded_idxs = load_model_objects(new_model->objects);
+        std::vector<size_t> loaded_idxs;
+        {
+            BUTING_PERF_SPAN("file", "Plater::priv::load_model_objects", "load_model_objects");
+            loaded_idxs = load_model_objects(new_model->objects);
+        }
         obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
         if (hasRawGeometryImport)
         {
