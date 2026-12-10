@@ -1,4 +1,6 @@
 #include "TriangleMeshDeal.hpp"
+#include <unordered_map>
+#include <unordered_set>
 
 #include <array>
 #include <igl/loop.h>
@@ -20,6 +22,16 @@ std::atomic<uint64_t> s_local_its_call_count{0};
 } // namespace
 
 namespace Slic3r {
+
+namespace {
+// Undirected edge key: vertex indices fit in 32 bits, so pack (min,max) into one uint64.
+inline uint64_t subdiv_edge_key(uint32_t a, uint32_t b)
+{
+    return (uint64_t(std::min(a, b)) << 32) | uint64_t(std::max(a, b));
+}
+
+} // namespace
+
 TriangleMesh TriangleMeshDeal::smooth_triangle_mesh(const TriangleMesh& mesh, bool& ok, std::vector<std::pair<int, int>>* out_origins)
 {
     if (mesh.its.vertices.empty() || mesh.its.indices.empty())
@@ -146,14 +158,14 @@ TriangleMesh TriangleMeshDeal::smooth_triangle_mesh(const TriangleMesh& mesh, bo
 static std::vector<Vec3i32> face_neighbors_from_faces(const std::vector<stl_triangle_vertex_indices>& faces)
 {
     std::vector<Vec3i32>                             out(faces.size(), Vec3i32(-1, -1, -1));
-    std::map<std::pair<uint32_t, uint32_t>, Vec2i32> edge_first_face;
+    std::unordered_map<uint64_t, Vec2i32> edge_first_face;
+    edge_first_face.reserve(faces.size() * 3);
     for (int i = 0; i < int(faces.size()); ++i) {
         const stl_triangle_vertex_indices& tri = faces[i];
         for (int j = 0; j < 3; ++j) {
             const uint32_t a = uint32_t(tri[j]);
             const uint32_t b = uint32_t(tri[(j + 1) % 3]);
-            const auto     key    = a < b ? std::make_pair(a, b) : std::make_pair(b, a);
-            const auto     result = edge_first_face.emplace(key, Vec2i32(i, j));
+            const auto     result = edge_first_face.emplace(subdiv_edge_key(a, b), Vec2i32(i, j));
             if (result.second)
                 continue;
             const Vec2i32 first = result.first->second;
@@ -166,6 +178,60 @@ static std::vector<Vec3i32> face_neighbors_from_faces(const std::vector<stl_tria
         }
     }
     return out;
+}
+
+// Per-patch adjacency shared by all subdivision attempts of one call: the face
+// pairing, the vertex 1-ring (CSR, neighbours ascending) and the incident faces
+// per vertex. All of it depends on the selected faces only, so rebuilding it for
+// the repair round is pure waste.
+struct SubdivPatchTopology
+{
+    std::vector<Vec3i32>          ff_index;
+    std::vector<uint32_t>         nbr_offsets; // size vertex_count + 1
+    std::vector<uint32_t>         nbr;         // neighbours, ascending per vertex
+    std::vector<char>             on_boundary;
+    std::vector<std::vector<int>> vertex_faces;
+};
+
+static SubdivPatchTopology build_patch_topology(const std::vector<stl_triangle_vertex_indices>& faces, size_t vertex_count)
+{
+    SubdivPatchTopology topo;
+    topo.ff_index = face_neighbors_from_faces(faces);
+
+    topo.on_boundary.assign(vertex_count, 0);
+
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    pairs.reserve(faces.size() * 6);
+    topo.vertex_faces.resize(vertex_count);
+    for (size_t i = 0; i < faces.size(); ++i) {
+        const stl_triangle_vertex_indices& tri = faces[i];
+        for (int j = 0; j < 3; ++j) {
+            const uint32_t a = uint32_t(tri[j]);
+            const uint32_t b = uint32_t(tri[(j + 1) % 3]);
+            if (topo.ff_index[i][j] < 0) {
+                topo.on_boundary[a] = 1;
+                topo.on_boundary[b] = 1;
+            }
+            pairs.emplace_back(a, b);
+            pairs.emplace_back(b, a);
+        }
+        topo.vertex_faces[size_t(tri[0])].push_back(int(i));
+        topo.vertex_faces[size_t(tri[1])].push_back(int(i));
+        topo.vertex_faces[size_t(tri[2])].push_back(int(i));
+    }
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+
+    topo.nbr_offsets.assign(vertex_count + 1, 0);
+    for (const auto& p : pairs)
+        ++topo.nbr_offsets[size_t(p.first) + 1];
+    for (size_t v = 0; v < vertex_count; ++v)
+        topo.nbr_offsets[v + 1] += topo.nbr_offsets[v];
+    topo.nbr.resize(pairs.size());
+    std::vector<uint32_t> cursor(topo.nbr_offsets.begin(), topo.nbr_offsets.end() - 1);
+    for (const auto& p : pairs)
+        topo.nbr[cursor[size_t(p.first)]++] = p.second;
+    return topo;
 }
 
 // Loop subdivision variant for local smoothing. ALL selected faces are passed in and
@@ -195,11 +261,12 @@ static std::vector<Vec3i32> face_neighbors_from_faces(const std::vector<stl_tria
 // caller can look shared edge points up in O(log E) instead of scanning the vertex array.
 static indexed_triangle_set loop_subdivide_fixed_boundary(const std::vector<stl_vertex>&                    vertices,
                                                           const std::vector<stl_triangle_vertex_indices>&  faces,
+                                                          const SubdivPatchTopology&                       topo,
                                                           const std::vector<char>&                         subdivide_face,
-                                                          std::map<std::pair<uint32_t, uint32_t>, uint32_t>* edge_new_vertex_out = nullptr,
+                                                          std::unordered_map<uint64_t, uint32_t>* edge_new_vertex_out = nullptr,
                                                           const std::vector<char>*                         vertex_boundary_extra = nullptr,
                                                           bool                                             linear = false,
-                                                          const std::set<std::pair<uint32_t, uint32_t>>*   force_midpoint_edges = nullptr)
+                                                          const std::unordered_set<uint64_t>*              force_midpoint_edges = nullptr)
 {
     const size_t vertex_count = vertices.size();
     const size_t face_count   = faces.size();
@@ -213,29 +280,13 @@ static indexed_triangle_set loop_subdivide_fixed_boundary(const std::vector<stl_
     // Edge pairing over ALL selected faces: an edge with no second selected face is a
     // true patch-boundary edge, everything else (including edges shared with boundary
     // faces that are not split here) is an interior edge.
-    const std::vector<Vec3i32> ff_index = face_neighbors_from_faces(faces);
+    const std::vector<Vec3i32>& ff_index = topo.ff_index;
 
     // One new vertex per undirected edge of a split face, appended after the originals.
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> edge_new_vertex;
-    // 1-ring neighbours and boundary flag of the original vertices.
-    std::vector<std::set<uint32_t>> vertex_neighbors(vertex_count);
-    std::vector<char>               vertex_on_boundary(vertex_count, 0);
-
-    for (size_t face = 0; face < face_count; ++face)
-    {
-        const stl_triangle_vertex_indices& tri = faces[face];
-        for (int j = 0; j < 3; ++j)
-        {
-            const uint32_t a = tri[j];
-            const uint32_t b = tri[(j + 1) % 3];
-            vertex_neighbors[a].insert(b);
-            vertex_neighbors[b].insert(a);
-            if (ff_index[face][j] < 0) {
-                vertex_on_boundary[a] = 1;
-                vertex_on_boundary[b] = 1;
-            }
-        }
-    }
+    std::unordered_map<uint64_t, uint32_t> edge_new_vertex;
+    edge_new_vertex.reserve(face_count * 2);
+    // Boundary flag of the original vertices (copied, the extra pins are OR-ed in below).
+    std::vector<char> vertex_on_boundary = topo.on_boundary;
     if (vertex_boundary_extra != nullptr) {
         // Vertices referenced by faces outside the selection stay fixed as well.
         for (size_t v = 0; v < vertex_count; ++v)
@@ -250,8 +301,8 @@ static indexed_triangle_set loop_subdivide_fixed_boundary(const std::vector<stl_
         for (int j = 0; j < 3; ++j) {
             const uint32_t a = tri[j];
             const uint32_t b = tri[(j + 1) % 3];
-            const auto edge_key = a < b ? std::make_pair(a, b) : std::make_pair(b, a);
-            const auto result   = edge_new_vertex.emplace(edge_key, uint32_t(out.vertices.size()));
+            const uint64_t edge_key = subdiv_edge_key(a, b);
+            const auto     result   = edge_new_vertex.emplace(edge_key, uint32_t(out.vertices.size()));
             if (result.second) {
                 if (linear || ff_index[face][j] < 0 || (vertex_on_boundary[a] && vertex_on_boundary[b])
                     || (force_midpoint_edges != nullptr && force_midpoint_edges->count(edge_key) > 0))
@@ -300,24 +351,20 @@ static indexed_triangle_set loop_subdivide_fixed_boundary(const std::vector<stl_
     // safe fraction in closed form. Each vertex is clamped against the positions of
     // the other corners AFTER their own clamps were applied.
     if (! linear) {
-        std::vector<std::vector<int>> vertex_faces(vertex_count);
-        for (size_t face = 0; face < face_count; ++face) {
-            const stl_triangle_vertex_indices& tri = faces[face];
-            vertex_faces[size_t(tri[0])].push_back(int(face));
-            vertex_faces[size_t(tri[1])].push_back(int(face));
-            vertex_faces[size_t(tri[2])].push_back(int(face));
-        }
+        const std::vector<std::vector<int>>& vertex_faces = topo.vertex_faces;
 
         for (size_t v = 0; v < vertex_count; ++v) {
             if (vertex_on_boundary[v])
                 continue;
-            const size_t n = vertex_neighbors[v].size();
+            const uint32_t nb_begin = topo.nbr_offsets[v];
+            const uint32_t nb_end   = topo.nbr_offsets[v + 1];
+            const size_t   n        = size_t(nb_end) - size_t(nb_begin);
             if (n == 0)
                 continue;
             const float beta = (n == 3) ? (3.f / 16.f) : (3.f / (8.f * float(n)));
             stl_vertex    sum = stl_vertex::Zero();
-            for (uint32_t nb : vertex_neighbors[v])
-                sum += vertices[nb];
+            for (uint32_t k = nb_begin; k < nb_end; ++k)
+                sum += vertices[topo.nbr[k]];
             const stl_vertex loop_pos = (1.f - float(n) * beta) * vertices[v] + beta * sum;
             const stl_vertex orig     = out.vertices[v];
 
@@ -484,13 +531,14 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
     // paired and would corrupt the boundary stitching below. Boundary edges (a
     // single selected face) are fine.
     {
-        std::map<std::pair<int, int>, int> edge_face_count;
+        std::unordered_map<uint64_t, int> edge_face_count;
+        edge_face_count.reserve(selected_faces.size() * 3);
         for (const auto& face : selected_faces) {
             const int v[3] = {face(0), face(1), face(2)};
             for (int j = 0; j < 3; ++j) {
-                const int a = std::min(v[j], v[(j + 1) % 3]);
-                const int b = std::max(v[j], v[(j + 1) % 3]);
-                if (++edge_face_count[{a, b}] > 2)
+                const uint32_t a = uint32_t(std::min(v[j], v[(j + 1) % 3]));
+                const uint32_t b = uint32_t(std::max(v[j], v[(j + 1) % 3]));
+                if (++edge_face_count[subdiv_edge_key(a, b)] > 2)
                 {
                     ok = false;
                     if (failure != nullptr)
@@ -516,13 +564,14 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
 
     // Selected edge key -> number of incident faces OUTSIDE the selection; edges
     // that no unselected face touches are absent or zero.
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> selected_edge_outside_hits;
+    std::unordered_map<uint64_t, uint32_t> selected_edge_outside_hits;
+    selected_edge_outside_hits.reserve(selected_faces.size() * 3);
     for (const auto& face : selected_faces) {
         const uint32_t v[3] = {uint32_t(face(0)), uint32_t(face(1)), uint32_t(face(2))};
         for (int j = 0; j < 3; ++j) {
             const uint32_t a = std::min(v[j], v[(j + 1) % 3]);
             const uint32_t b = std::max(v[j], v[(j + 1) % 3]);
-            selected_edge_outside_hits[{a, b}] = 0;
+            selected_edge_outside_hits[subdiv_edge_key(a, b)] = 0;
         }
     }
 
@@ -541,7 +590,7 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
         for (int j = 0; j < 3; ++j) {
             const uint32_t a = std::min(v[j], v[(j + 1) % 3]);
             const uint32_t b = std::max(v[j], v[(j + 1) % 3]);
-            const auto it = selected_edge_outside_hits.find(std::make_pair(a, b));
+            const auto it = selected_edge_outside_hits.find(subdiv_edge_key(a, b));
             if (it != selected_edge_outside_hits.end())
                 ++it->second;
         }
@@ -559,8 +608,7 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
                 continue;
             const uint32_t a = uint32_t(tri[j]);
             const uint32_t b = uint32_t(tri[(j + 1) % 3]);
-            const auto key = a < b ? std::make_pair(a, b) : std::make_pair(b, a);
-            const auto it  = selected_edge_outside_hits.find(key);
+            const auto it = selected_edge_outside_hits.find(subdiv_edge_key(a, b));
             if (it != selected_edge_outside_hits.end() && it->second > 0)
                 selected_ff_index[face][j] = -1;
         }
@@ -615,9 +663,12 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
     // Loop result unchanged: reprocessing such a region further mostly freezes
     // midpoint patches over it, which visually hurts more than the few invalid
     // children it would remove.
+    // The patch pairing / 1-ring / incident faces do not depend on the attempt, build them once.
+    const SubdivPatchTopology patch_topo = build_patch_topology(selected_faces, vertices.size());
+
     indexed_triangle_set its;
     std::vector<int>     child_parent; // direct parent (selected face index) of every region child
-    std::set<std::pair<uint32_t, uint32_t>> forced_midpoint_edges; // downgraded edges → exact midpoints
+    std::unordered_set<uint64_t> forced_midpoint_edges; // downgraded edges → exact midpoints
     std::vector<char>    pinned_vertices(vertices.size(), 0);      // downgraded vertices → never repositioned
     std::vector<int>     failed_parents;
     bool                 level_valid = false;
@@ -632,8 +683,8 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
 
         // Edge -> index of the vertex inserted on that edge; fresh per attempt, so
         // the two attempts share no vertex indices.
-        std::map<std::pair<uint32_t, uint32_t>, uint32_t> edge_new_vertex;
-        its = loop_subdivide_fixed_boundary(vertices, selected_faces, subdivide_face, &edge_new_vertex, &effective_pins, false,
+        std::unordered_map<uint64_t, uint32_t> edge_new_vertex;
+        its = loop_subdivide_fixed_boundary(vertices, selected_faces, patch_topo, subdivide_face, &edge_new_vertex, &effective_pins, false,
                                             &forced_midpoint_edges);
 
         // The split children were emitted first, four per split face in face order:
@@ -647,12 +698,12 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
     // (both incident faces are boundary faces); cached so that boundary faces sharing such
     // an edge reuse the same vertex instead of duplicating it. The endpoints may have
     // been repositioned by the subdivision, so read them from its.vertices.
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> created_edge_midpoint;
+    std::unordered_map<uint64_t, uint32_t> created_edge_midpoint;
     // Index of the vertex sitting at the midpoint of the edge (u, v): either the one the
     // subdivision already inserted on it, or a newly created one.
     auto edge_midpoint_vertex = [&](int u, int v) -> int {
-        const auto key = u < v ? std::make_pair(uint32_t(u), uint32_t(v)) : std::make_pair(uint32_t(v), uint32_t(u));
-        const auto it  = edge_new_vertex.find(key);
+        const uint64_t key = subdiv_edge_key(uint32_t(u), uint32_t(v));
+        const auto     it  = edge_new_vertex.find(key);
         if (it != edge_new_vertex.end())
             return int(it->second);
         const auto cit = created_edge_midpoint.find(key);
@@ -762,7 +813,7 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
             for (int j = 0; j < 3; ++j) {
                 const uint32_t a = tri[j];
                 const uint32_t b = tri[(j + 1) % 3];
-                forced_midpoint_edges.insert(a < b ? std::make_pair(a, b) : std::make_pair(b, a));
+                forced_midpoint_edges.insert(subdiv_edge_key(a, b));
                 pinned_vertices[size_t(a)] = 1;
                 pinned_vertices[size_t(b)] = 1;
             }
@@ -791,7 +842,7 @@ indexed_triangle_set TriangleMeshDeal::smooth_triangle_mesh_local_its(const inde
             for (int j = 0; j < 3; ++j) {
                 const uint32_t a = tri[j];
                 const uint32_t b = tri[(j + 1) % 3];
-                if (forced_midpoint_edges.count(a < b ? std::make_pair(a, b) : std::make_pair(b, a)) > 0) {
+                if (forced_midpoint_edges.count(subdiv_edge_key(a, b)) > 0) {
                     s_final_downgraded.push_back(tri);
                     break;
                 }
