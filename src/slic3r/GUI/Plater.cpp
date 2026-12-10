@@ -12749,7 +12749,7 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
     ModelInstancePtrs new_instances;
 #endif /* AUTOPLACEMENT_ON_LOAD */
     for (ModelObject *model_object : model_objects) {
-        auto *object = model.add_object(*model_object);
+        ModelObject *object = model.add_object(*model_object);
         object->sort_volumes(true);
         std::string object_name = object->name.empty() ? fs::path(object->input_file).filename().string() : object->name;
         obj_idxs.push_back(obj_count++);
@@ -20626,23 +20626,43 @@ void Plater::convert_unit(ConversionType conv_type)
 
 void Plater::apply_cut_object_to_model(size_t obj_idx, const ModelObjectPtrs& new_objects)
 {
-    model().delete_object(obj_idx);
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_model_delete");
+        model().delete_object(obj_idx);
+    }
     // Deleting the object shifts the indices of all objects after it; the plates keep
     // (obj_id, instance_id) registration sets, so they must be told to shift as well.
     // Without this the previously registered objects stay registered under stale indices
     // and get reassigned to wrong plates on the next update/move.
-    p->partplate_list.notify_instance_removed(obj_idx, -1);
-    sidebar().obj_list()->delete_object_from_list(obj_idx);
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_plate_notify");
+        p->partplate_list.notify_instance_removed(obj_idx, -1);
+    }
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_list_delete");
+        // The replacement objects are loaded right below, which refreshes the UI state anyway;
+        // skip the interim full selection update for an object that is about to disappear.
+        sidebar().obj_list()->delete_object_from_list(obj_idx, /*call_selection_changed=*/false);
+    }
 
     // suppress to call selection update for Object List to avoid call of early Gizmos on/off update
-    p->load_model_objects(new_objects, false, false);
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_load");
+        p->load_model_objects(new_objects, false, false);
+    }
 
     // now process all updates of the 3d scene
-    update();
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_update");
+        update();
+    }
     // Update InfoItems in ObjectList after update() to use of a correct value of the GLCanvas3D::is_sinking(),
     // which is updated after a view3D->reload_scene(false, flags & (unsigned int)UpdateParams::FORCE_FULL_SCREEN_REFRESH) call
-    for (size_t idx = 0; idx < p->model.objects.size(); idx++)
-        wxGetApp().obj_list()->update_info_items(idx);
+    {
+        BUTING_PERF_SPAN("cut_apply", "Plater::apply_cut_object_to_model", "cut_apply_info");
+        for (size_t idx = 0; idx < p->model.objects.size(); idx++)
+            wxGetApp().obj_list()->update_info_items(idx);
+    }
 
     Selection& selection = p->get_selection();
     size_t last_id = p->model.objects.size() - 1;

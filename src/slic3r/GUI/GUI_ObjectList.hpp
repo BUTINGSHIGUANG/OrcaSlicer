@@ -344,7 +344,7 @@ public:
     wxDataViewItemArray add_volumes_to_object_in_list(size_t obj_idx, std::function<bool(const ModelVolume *)> add_to_selection = nullptr);
     // Delete object from the list
     void delete_object_from_list();
-    void delete_object_from_list(const size_t obj_idx);
+    void delete_object_from_list(const size_t obj_idx, bool call_selection_changed = true);
     void delete_volume_from_list(const size_t obj_idx, const size_t vol_idx);
     void delete_instance_from_list(const size_t obj_idx, const size_t inst_idx);
     void delete_from_model_and_list(const ItemType type, const int obj_idx, const int sub_obj_idx);

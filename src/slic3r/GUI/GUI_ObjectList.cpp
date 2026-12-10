@@ -4258,9 +4258,21 @@ void ObjectList::delete_object_from_list()
         select_item([this, item]() { return m_objects_model->Delete(m_objects_model->GetParent(item)); });
 }
 
-void ObjectList::delete_object_from_list(const size_t obj_idx)
+void ObjectList::delete_object_from_list(const size_t obj_idx, bool call_selection_changed)
 {
-    select_item([this, obj_idx]() { return m_objects_model->Delete(m_objects_model->GetItemById(obj_idx)); });
+    if (call_selection_changed) {
+        select_item([this, obj_idx]() { return m_objects_model->Delete(m_objects_model->GetItemById(obj_idx)); });
+        return;
+    }
+    // The item is removed and the selection cleared, but the caller will refresh the UI state
+    // itself (e.g. apply_cut_object_to_model loads the replacement objects right afterwards, which
+    // triggers part_selection_changed() again).
+    m_prevent_list_events      = true;
+    m_prevent_list_manipulation = true;
+    UnselectAll();
+    m_objects_model->Delete(m_objects_model->GetItemById(obj_idx));
+    m_prevent_list_manipulation = false;
+    m_prevent_list_events      = false;
 }
 
 void ObjectList::delete_volume_from_list(const size_t obj_idx, const size_t vol_idx)
