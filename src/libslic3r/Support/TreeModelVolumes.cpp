@@ -202,7 +202,8 @@ void TreeModelVolumes::precalculate(const PrintObject& print_object, const coord
         update_radius_until_layer(ceilRadius(config.getRadius(distance_to_top, 0) + m_current_min_xy_dist_delta));
         // the maximum radius that the radius with the min_xy_dist can achieve
         update_radius_until_layer(ceilRadius(config.getRadius(distance_to_top, 0)));
-        update_radius_until_layer(ceilRadius(config.recommendedMinRadius(current_layer) + m_current_min_xy_dist_delta));
+        if (const coord_t min_r = config.recommendedMinRadius(current_layer); min_r > 0)
+            update_radius_until_layer(ceilRadius(min_r + m_current_min_xy_dist_delta));
     }
 
     if (throw_on_cancel)
@@ -664,8 +665,10 @@ void TreeModelVolumes::calculateAvoidance(const std::vector<RadiusLayerPair> &ke
             const float max_move           = task.slow() ? m_max_move_slow : m_max_move;
             // Limiting the offset step so that unioning the shrunk latest_avoidance with the current layer collisions
             // will not create gaps in the resulting avoidance region letting a tree support branch tunneling through an object wall.
-            float move_step      = 1.9 * std::max(task.radius, m_current_min_xy_dist);
-            int   move_steps     = round_up_divide<int>(max_move, move_step);
+            float move_step      = 1.9f * float(std::max(task.radius, m_current_min_xy_dist));
+            if (move_step < scaled<float>(0.05f))
+                move_step = std::max(float(m_radius_0), scaled<float>(0.05f));
+            int   move_steps     = (max_move > 0.f) ? std::max(1, round_up_divide<int>(int(max_move), int(move_step))) : 1;
             assert(move_steps > 0);
             float last_move_step = max_move - (move_steps - 1) * move_step;
             if (last_move_step < scaled<float>(0.05)) {
