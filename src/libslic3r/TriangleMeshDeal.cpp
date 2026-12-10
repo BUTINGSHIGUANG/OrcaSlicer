@@ -57,20 +57,43 @@ TriangleMesh TriangleMeshDeal::smooth_triangle_mesh(const TriangleMesh& mesh, bo
     // renumbers vertices).
     std::vector<int> kept_to_original;
     {
-        std::set<std::array<int, 3>>             seen_faces;
-        std::vector<stl_triangle_vertex_indices> unique_faces;
-        unique_faces.reserve(input.indices.size());
-        kept_to_original.reserve(input.indices.size());
+        // Sort the three indexes so the key matches a face regardless of rotation
+        // and winding: both kinds of repeat make the edges non-manifold for igl::loop().
+        // A flat sort is much cheaper than a node-based set; equal keys keep the
+        // lowest face index, which is exactly the first occurrence.
+        struct FaceKey
+        {
+            uint32_t v[3];
+            int      face_idx;
+        };
+        std::vector<FaceKey> keys;
+        keys.reserve(input.indices.size());
         for (int face_idx = 0; face_idx < int(input.indices.size()); ++face_idx) {
-            const auto& face = input.indices[face_idx];
-            // Sort the three indexes so the key matches a face regardless of rotation
-            // and winding: both kinds of repeat make the edges non-manifold for igl::loop().
-            std::array<int, 3> key = {face(0), face(1), face(2)};
+            const auto&      face = input.indices[face_idx];
+            std::array<uint32_t, 3> key = {uint32_t(face(0)), uint32_t(face(1)), uint32_t(face(2))};
             std::sort(key.begin(), key.end());
-            if (seen_faces.insert(key).second) {
-                unique_faces.push_back(face);
-                kept_to_original.push_back(face_idx);
-            }
+            keys.push_back(FaceKey{{key[0], key[1], key[2]}, face_idx});
+        }
+        std::sort(keys.begin(), keys.end(), [](const FaceKey& a, const FaceKey& b) {
+            if (a.v[0] != b.v[0]) return a.v[0] < b.v[0];
+            if (a.v[1] != b.v[1]) return a.v[1] < b.v[1];
+            if (a.v[2] != b.v[2]) return a.v[2] < b.v[2];
+            return a.face_idx < b.face_idx;
+        });
+        std::vector<int> kept;
+        kept.reserve(input.indices.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i == 0 || keys[i].v[0] != keys[i - 1].v[0] || keys[i].v[1] != keys[i - 1].v[1] ||
+                keys[i].v[2] != keys[i - 1].v[2])
+                kept.push_back(keys[i].face_idx);
+        }
+        std::sort(kept.begin(), kept.end());
+        kept_to_original.reserve(kept.size());
+        std::vector<stl_triangle_vertex_indices> unique_faces;
+        unique_faces.reserve(kept.size());
+        for (int face_idx : kept) {
+            unique_faces.push_back(input.indices[face_idx]);
+            kept_to_original.push_back(face_idx);
         }
         input.indices = std::move(unique_faces);
     }
@@ -89,18 +112,22 @@ TriangleMesh TriangleMeshDeal::smooth_triangle_mesh(const TriangleMesh& mesh, bo
     // cannot be paired inside igl::loop() and the subdivision crashes. Open edges
     // (a single face) are allowed: loop() handles boundary vertices explicitly.
     {
-        std::map<std::pair<int, int>, int> edge_face_count;
+        std::vector<uint64_t> edges;
+        edges.reserve(input.indices.size() * 3);
         for (const auto& face : input.indices) {
-            const int v[3] = {face(0), face(1), face(2)};
-            for (int j = 0; j < 3; ++j) {
-                const int a = std::min(v[j], v[(j + 1) % 3]);
-                const int b = std::max(v[j], v[(j + 1) % 3]);
-                if (++edge_face_count[{a, b}] > 2)
-                {
-                    ok = false;
-                    return TriangleMesh();
-                }
+            const uint32_t v[3] = {uint32_t(face(0)), uint32_t(face(1)), uint32_t(face(2))};
+            for (int j = 0; j < 3; ++j)
+                edges.push_back((uint64_t(std::min(v[j], v[(j + 1) % 3])) << 32) | uint64_t(std::max(v[j], v[(j + 1) % 3])));
+        }
+        std::sort(edges.begin(), edges.end());
+        for (size_t i = 0; i < edges.size();) {
+            size_t j = i + 1;
+            while (j < edges.size() && edges[j] == edges[i]) ++j;
+            if (j - i > 2) {
+                ok = false;
+                return TriangleMesh();
             }
+            i = j;
         }
     }
 
