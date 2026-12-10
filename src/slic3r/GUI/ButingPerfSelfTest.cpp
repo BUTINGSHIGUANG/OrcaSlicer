@@ -907,11 +907,14 @@ CaseOut run_case(Plater* plater, const std::string& name, const std::string& mod
         select_object(plater, 0);
         const size_t before_objects = plater->model().objects.size();
         const size_t before_volumes = object->volumes.size();
+        ButingPerf::Span wait_span("selftest_core", "ObjectList::boolean", "object_boolean_wait");
         list->boolean();
-        pump_events(300);
-        out.ok = plater->model().objects.size() == before_objects && !plater->model().objects.empty() &&
+        const bool job_done = wait_for_idle(plater, 120000);
+        pump_events(50);
+        out.ok = job_done && plater->model().objects.size() == before_objects && !plater->model().objects.empty() &&
                  plater->model().objects.front()->volumes.size() == 1 && before_volumes > 1;
-        out.reason = out.ok ? "volumes merged into one object" : "boolean result unexpected";
+        out.reason = out.ok ? "volumes merged into one object" :
+                     (job_done ? "boolean result unexpected" : "boolean job did not finish");
         return out;
     }
 

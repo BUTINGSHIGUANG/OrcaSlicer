@@ -35,6 +35,10 @@
 
 #include "slic3r/Utils/FixModelByWin10.hpp"
 #include "slic3r/Utils/ButingPerf.hpp"
+#include "slic3r/GUI/Jobs/Worker.hpp"
+#include "libslic3r/CSGMesh/CSGMesh.hpp"
+#include "libslic3r/CSGMesh/ModelToCSGMesh.hpp"
+#include "libslic3r/CSGMesh/PerformCSGMeshBooleans.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
@@ -3223,6 +3227,23 @@ void ObjectList::layers_editing()
     Expand(layers_item);
 }
 
+namespace {
+
+// Payload for the asynchronous mesh boolean. The CSG parts own their meshes through
+// shared_ptr, so the worker thread never touches ModelObject data.
+struct MeshBooleanJobData
+{
+    std::vector<csg::CSGPart>                                parts;
+    std::vector<std::shared_ptr<const indexed_triangle_set>> owned_meshes;
+    std::vector<Transform3d>                                 instance_matrices;
+    TriangleMesh                                             mesh;
+    bool                                                     failed = false;
+    int                                                      fail_reason = -1;
+    std::string                                              fail_part;
+};
+
+} // namespace
+
 // BBS: merge parts of a single object into one volume, similar to export_stl, but no need to export and then import
 void ObjectList::boolean()
 {
@@ -3232,9 +3253,14 @@ void ObjectList::boolean()
     if (obj_idxs.empty() && vol_idxs.empty())
         return;
 
-    Plater::TakeSnapshot snapshot(wxGetApp().plater(), "boolean");
+    Worker &worker = wxGetApp().plater()->get_ui_job_worker();
+    if (!worker.is_idle()) {
+        wxGetApp().notification_manager()->push_plater_error_notification(
+            _u8L("Another background operation is running. Please wait until it finishes."));
+        return;
+    }
 
-    ModelObject* object = (*m_objects)[obj_idxs.front()];
+    ModelObject *object = (*m_objects)[obj_idxs.front()];
 
     const bool keep_painting = wxGetApp().app_config->get_bool("keep_painting");
     std::vector<std::pair<std::optional<TriangleSelector::SavedPainting>, Transform3d>> saved_paintings;
@@ -3242,58 +3268,159 @@ void ObjectList::boolean()
         // Save painting of all the positive parts (original vertex/corner order;
         // the relative transform is applied once per instance below).
         saved_paintings.reserve(object->volumes.size());
-        for (const ModelVolume* vol : object->volumes) {
-            if (vol && vol->mesh_ptr() && vol->is_model_part() && vol->is_any_painted()) {
+        for (const ModelVolume *vol : object->volumes) {
+            if (vol && vol->mesh_ptr() && vol->is_model_part() && vol->is_any_painted())
                 saved_paintings.emplace_back(vol->save_painting(), vol->get_matrix());
-            }
         }
     }
 
-    TriangleMesh mesh = Plater::combine_mesh_fff(*object, -1, [this](const std::string& msg) {return wxGetApp().notification_manager()->push_plater_error_notification(msg); });
+    // Prepare a self-contained payload on the main thread. The worker must not read ModelObject data.
+    auto data = std::make_shared<MeshBooleanJobData>();
+    csg::model_to_csgmesh(*object, Transform3d::Identity(), std::back_inserter(data->parts),
+                          csg::mpartsPositive | csg::mpartsNegative);
+    data->owned_meshes.reserve(data->parts.size());
+    for (csg::CSGPart &part : data->parts)
+        if (const indexed_triangle_set *mesh = csg::get_mesh(part)) {
+            auto owned = std::make_shared<const indexed_triangle_set>(*mesh);
+            part.its_ptr = owned;
+            data->owned_meshes.emplace_back(std::move(owned));
+        }
+    for (const ModelInstance *instance : object->instances)
+        data->instance_matrices.emplace_back(instance->get_matrix());
 
-    // add mesh to model as a new object, keep the original object's name and config
-    Model* model = object->get_model();
-    ModelObject* new_object = model->add_object();
-    new_object->name = object->name;
-    new_object->config.assign_config(object->config);
-    if (new_object->instances.empty())
-        new_object->add_instance();
-    ModelVolume* new_volume = new_object->add_volume(mesh);
+    const ObjectID source_id = object->id();
 
-    // Remap paint
-    if (keep_painting) {
-        for (const auto& [saved_painting, volume_matrix] : saved_paintings) {
-            if (saved_painting) {
-                // For each original painted volume, apply it to each instance:
-                // combine_mesh_fff() merged every instance into one mesh, each
-                // at its own placement. The inverse of (instance * volume) maps
-                // that placement back into the volume's own coordinate space.
-                for (const ModelInstance* i : object->instances) {
-                    const Transform3d target_to_source = (i->get_matrix() * volume_matrix).inverse();
-                    // The result volume was created through add_volume(), which
-                    // re-centered the stored mesh: compensate the centering.
-                    new_volume->restore_painting_on_centered_result(saved_painting, target_to_source, true);
+    const bool queued = queue_job(
+        worker,
+        [data](Job::Ctl &ctl) {
+            // Fallback identical to the synchronous path: merge the positive parts.
+            auto merge_positive_parts = [&data]() {
+                TriangleMesh merged;
+                for (const csg::CSGPart &part : data->parts)
+                    if (part.operation == csg::CSGType::Union)
+                        if (const indexed_triangle_set *its = csg::get_mesh(part)) {
+                            indexed_triangle_set copy = *its;
+                            its_transform(copy, csg::get_transform(part), true);
+                            TriangleMesh m(copy);
+                            merged.merge(m);
+                        }
+                return merged;
+            };
+            try {
+                if (ctl.was_canceled())
+                    return;
+                TriangleMesh merged;
+                const auto   check = csg::check_csgmesh_booleans(Range{std::begin(data->parts), std::end(data->parts)});
+                if (std::get<0>(check) != csg::BooleanFailReason::OK) {
+                    data->failed      = true;
+                    data->fail_reason = int(std::get<0>(check));
+                    data->fail_part   = std::get<1>(check);
+                    merged            = merge_positive_parts();
+                } else {
+                    MeshBoolean::mcut::McutMeshPtr mesh_ptr =
+                        csg::perform_csgmesh_booleans_mcut(Range{std::begin(data->parts), std::end(data->parts)});
+                    merged = mesh_ptr ? MeshBoolean::mcut::mcut_to_triangle_mesh(*mesh_ptr) : TriangleMesh();
+                    if (merged.empty()) {
+                        data->failed = true;
+                        merged       = merge_positive_parts();
+                    }
+                }
+                if (ctl.was_canceled())
+                    return;
+                TriangleMesh out;
+                for (const Transform3d &instance_matrix : data->instance_matrices) {
+                    TriangleMesh instance_mesh = merged;
+                    instance_mesh.transform(instance_matrix, true);
+                    out.merge(instance_mesh);
+                }
+                data->mesh = std::move(out);
+            } catch (...) {
+                data->failed = true;
+            }
+        },
+        [this, data, source_id, saved_paintings, keep_painting](bool canceled, std::exception_ptr &eptr) {
+            if (canceled || eptr || data->mesh.empty()) {
+                if (!canceled && data->failed)
+                    wxGetApp().notification_manager()->push_plater_error_notification(
+                        _u8L("Unable to perform boolean operation on model meshes. Only positive parts will be kept. "
+                             "You may fix the meshes and try again."));
+                return;
+            }
+            if (data->failed) {
+                std::string fail_msg = _u8L("Unable to perform boolean operation on model meshes. "
+                                            "Only positive parts will be kept. You may fix the meshes and try again.");
+                if (data->fail_reason >= 0) {
+                    std::map<csg::BooleanFailReason, std::string> fail_reasons = {
+                        {csg::BooleanFailReason::OK, "OK"},
+                        {csg::BooleanFailReason::MeshEmpty, Slic3r::format(_u8L("Reason: part \"%1%\" is empty."), data->fail_part)},
+                        {csg::BooleanFailReason::NotBoundAVolume, Slic3r::format(_u8L("Reason: part \"%1%\" does not bound a volume."), data->fail_part)},
+                        {csg::BooleanFailReason::SelfIntersect, Slic3r::format(_u8L("Reason: part \"%1%\" has self intersection."), data->fail_part)},
+                        {csg::BooleanFailReason::NoIntersection, Slic3r::format(_u8L("Reason: \"%1%\" and another part have no intersection."), data->fail_part)}};
+                    fail_msg += " " + fail_reasons[csg::BooleanFailReason(data->fail_reason)];
+                }
+                wxGetApp().notification_manager()->push_plater_error_notification(fail_msg);
+            }
+
+            // The user may have deleted or replaced the object while the job was running.
+            ModelObject *object = nullptr;
+            for (ModelObject *candidate : *m_objects)
+                if (candidate->id() == source_id) {
+                    object = candidate;
+                    break;
+                }
+            if (object == nullptr)
+                return;
+
+            const auto source_it = std::find(m_objects->begin(), m_objects->end(), object);
+            if (source_it == m_objects->end())
+                return;
+            const int source_idx = int(source_it - m_objects->begin());
+
+            Plater::TakeSnapshot snapshot(wxGetApp().plater(), "boolean");
+
+            // add mesh to model as a new object, keep the original object's name and config
+            Model *model           = object->get_model();
+            ModelObject *new_object = model->add_object();
+            new_object->name = object->name;
+            new_object->config.assign_config(object->config);
+            if (new_object->instances.empty())
+                new_object->add_instance();
+            ModelVolume *new_volume = new_object->add_volume(data->mesh);
+
+            // Remap paint
+            if (keep_painting) {
+                for (const auto &[saved_painting, volume_matrix] : saved_paintings) {
+                    if (saved_painting) {
+                        for (const ModelInstance *i : object->instances) {
+                            const Transform3d target_to_source = (i->get_matrix() * volume_matrix).inverse();
+                            new_volume->restore_painting_on_centered_result(saved_painting, target_to_source, true);
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    // BBS: ensure on bed but no need to ensure locate in the center around origin
-    new_object->ensure_on_bed();
-    new_object->center_around_origin();
-    new_object->translate_instances(-new_object->origin_translation);
-    new_object->origin_translation = Vec3d::Zero();
+            // BBS: ensure on bed but no need to ensure locate in the center around origin
+            new_object->ensure_on_bed();
+            new_object->center_around_origin();
+            new_object->translate_instances(-new_object->origin_translation);
+            new_object->origin_translation = Vec3d::Zero();
 
-    // BBS: notify it before move
-    notify_instance_updated(m_objects->size() - 1);
+            // BBS: notify it before move
+            notify_instance_updated(m_objects->size() - 1);
 
-    // remove selected objects
-    remove();
+            // remove the selected (source) object
+            select_item(m_objects_model->GetItemById(source_idx));
+            remove();
 
-    // Add new object(UNION) to the object_list
-    add_object_to_list(m_objects->size() - 1);
-    select_item(m_objects_model->GetItemById(m_objects->size() - 1));
-    update_selections_on_canvas();
+            // Add new object(UNION) to the object_list
+            add_object_to_list(m_objects->size() - 1);
+            select_item(m_objects_model->GetItemById(m_objects->size() - 1));
+            update_selections_on_canvas();
+        });
+
+    if (!queued)
+        wxGetApp().notification_manager()->push_plater_error_notification(
+            _u8L("Unable to start the boolean operation. Please try again."));
 }
 
 wxDataViewItem ObjectList::add_layer_root_item(const wxDataViewItem obj_item)
