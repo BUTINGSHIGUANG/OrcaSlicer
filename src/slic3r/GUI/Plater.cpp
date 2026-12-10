@@ -11669,7 +11669,6 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
     const auto loading = _L("Loading") + dots;
     ProgressDialog dlg(loading, "", 100, find_toplevel_parent(q), wxPD_AUTO_HIDE | wxPD_CAN_ABORT | wxPD_APP_MODAL);
     wxBusyCursor busy;
-    ButingPerf::Span load_pre_span("file", "Plater::priv::load_files", "load_files_pre");
 
     auto *new_model = (!load_model || one_by_one) ? nullptr : new Slic3r::Model();
     std::vector<size_t> obj_idxs;
@@ -11712,9 +11711,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
     const float LOAD_MODEL_RATIO             = 0.9;
     bool hasRawGeometryImport = false;
 
-    load_pre_span.finish();
     for (size_t i = 0; i < input_files.size(); ++i) {
-        BUTING_PERF_SPAN("file", "Plater::priv::load_files", "load_file_body");
         int file_percent = 0;
 
 #ifdef _WIN32
@@ -12383,7 +12380,6 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 }
 
                 if (plate_data.size() > 0) {
-                    BUTING_PERF_SPAN("file", "Plater::priv::load_files", "load_plates");
                     partplate_list.load_from_3mf_structure(plate_data);
                     partplate_list.update_slice_context_to_current_plate(background_process);
                     this->preview->update_gcode_result(partplate_list.get_current_slice_result());
@@ -12393,7 +12389,6 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
                 // BBS:: project embedded presets
                 if (project_presets.size() > 0) {
-                    BUTING_PERF_SPAN("file", "Plater::priv::load_files", "load_project_presets");
                     // load project embedded presets
                     PresetsConfigSubstitutions preset_substitutions;
                     PresetBundle &             preset_bundle = *wxGetApp().preset_bundle;
@@ -12686,7 +12681,6 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         q->select_view_3D("3D");
         wxGetApp().mainframe->select_tab(MainFrame::tp3DEditor);
     }
-    BUTING_PERF_SPAN("file", "Plater::priv::load_files", "load_files_post");
 
     if (load_model) {
         if (!silence) wxGetApp().app_config->update_skein_dir(input_files[input_files.size() - 1].parent_path().make_preferred().string());
