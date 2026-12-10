@@ -482,8 +482,12 @@ void Fill::_create_gap_fill(const Surface* surface, const FillParams& params, Ex
     if (this->print_object_config == nullptr) return;
 
     // Orca: Enable gap fill as per the user preference. Return early if gap fill is to not be applied.
+    // Sparse infill (density < 1) never runs gap fill and an empty non-overlapping area has nothing to
+    // fill, yet both cases used to run the whole covered-area + boolean chain and discard the result.
     if ((this->print_object_config->gap_fill_target.value == gftNowhere) ||
-        (surface->surface_type == stInternalSolid && this->print_object_config->gap_fill_target.value != gftEverywhere))
+        (surface->surface_type == stInternalSolid && this->print_object_config->gap_fill_target.value != gftEverywhere) ||
+        params.density < 1 ||
+        this->no_overlap_expolygons.empty())
         return;
 
     Flow new_flow = params.flow;
@@ -493,7 +497,7 @@ void Fill::_create_gap_fill(const Surface* surface, const FillParams& params, Ex
     if (!this->no_overlap_expolygons.empty())
         gapfill_areas = intersection_ex(gapfill_areas, this->no_overlap_expolygons);
 
-    if (gapfill_areas.size() > 0 && params.density >= 1) {
+    if (!gapfill_areas.empty()) {
         double min = 0.2 * new_flow.scaled_spacing() * (1 - INSET_OVERLAP_TOLERANCE);
         double max = 2. * new_flow.scaled_spacing();
         ExPolygons gaps_ex = diff_ex(

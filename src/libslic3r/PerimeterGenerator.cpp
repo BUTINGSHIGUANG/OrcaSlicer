@@ -1141,7 +1141,8 @@ void PerimeterGenerator::process_classic()
     } else {
         m_external_lower_polygons_series = generate_lower_polygons_series(this->ext_perimeter_flow.width());
     }
-    m_smaller_external_lower_polygons_series = generate_lower_polygons_series(this->smaller_ext_perimeter_flow.width());
+    // The smaller-width series is only read when a smaller-width external loop was actually produced,
+    // so it is generated lazily right before traverse_loops() instead of for every layer.
     // we need to process each island separately because we might have different
     // extra perimeters for each one
     Surfaces all_surfaces = this->slices->surfaces;
@@ -1176,6 +1177,9 @@ void PerimeterGenerator::process_classic()
             std::vector<PerimeterGeneratorLoops> contours(loop_number+1);    // depth => loops
             std::vector<PerimeterGeneratorLoops> holes(loop_number+1);       // depth => loops
             ThickPolylines thin_walls;
+            // Set when a smaller-width external loop was added, so its lower-polygons series can be
+            // generated lazily (only such loops ever read it).
+            bool has_smaller_width_loops = false;
             // we loop one time more than needed in order to find gaps after the last perimeter was applied
             for (int i = 0;; ++ i) {  // outer loop is 0
                 // Calculate next onion shell of perimeters.
@@ -1201,15 +1205,20 @@ void PerimeterGenerator::process_classic()
                             ex.medial_axis(min_width, ext_perimeter_width + ext_perimeter_spacing2, &thin_walls);
                     } else {
                         coord_t ext_perimeter_smaller_width = this->smaller_ext_perimeter_flow.scaled_width();
+                        const double narrow_area_threshold = (double)(ext_perimeter_width + ext_min_spacing_smaller) * scale_(narrow_loop_length_threshold);
                         for (const ExPolygon& expolygon : last) {
                             // BBS: judge whether it's narrow but not too long island which is hard to place two line
-                            ExPolygons expolys;
-                            expolys.push_back(expolygon);
-                            ExPolygons offset_result = offset2_ex(expolys,
-                                -float(ext_perimeter_width / 2. + ext_min_spacing_smaller / 2.),
-                                +float(ext_min_spacing_smaller / 2.));
-                            if (offset_result.empty() &&
-                                expolygon.area() < (double)(ext_perimeter_width + ext_min_spacing_smaller) * scale_(narrow_loop_length_threshold)) {
+                            // The area test is cheap and required for the smaller-width branch anyway, so large
+                            // islands no longer pay for a probe offset2_ex() whose result is thrown away.
+                            bool use_smaller_width = expolygon.area() < narrow_area_threshold;
+                            if (use_smaller_width) {
+                                ExPolygons expolys;
+                                expolys.push_back(expolygon);
+                                use_smaller_width = offset2_ex(expolys,
+                                    -float(ext_perimeter_width / 2. + ext_min_spacing_smaller / 2.),
+                                    +float(ext_min_spacing_smaller / 2.)).empty();
+                            }
+                            if (use_smaller_width) {
                                 // BBS: for narrow external loop, use smaller line width
                                 ExPolygons temp_result = offset_ex(expolygon, -float(ext_perimeter_smaller_width / 2.));
                                 offsets_with_smaller_width.insert(offsets_with_smaller_width.end(), temp_result.begin(), temp_result.end());
@@ -1294,6 +1303,7 @@ void PerimeterGenerator::process_classic()
 
                     //BBS: save perimeter loop which use smaller width
                     if (i == 0) {
+                        has_smaller_width_loops = has_smaller_width_loops || !offsets_with_smaller_width.empty();
                         for (const ExPolygon& expolygon : offsets_with_smaller_width) {
                             contours[i].emplace_back(PerimeterGeneratorLoop(expolygon.contour, i, true, true));
                             if (!expolygon.holes.empty()) {
@@ -1383,6 +1393,9 @@ void PerimeterGenerator::process_classic()
                 steep_overhang_contour = true;
                 steep_overhang_hole    = true;
             }
+            // Only generate the smaller-width lower series when such a loop actually exists.
+            if (has_smaller_width_loops && m_smaller_external_lower_polygons_series.empty())
+                m_smaller_external_lower_polygons_series = generate_lower_polygons_series(this->smaller_ext_perimeter_flow.width());
             ExtrusionEntityCollection entities = traverse_loops(*this, contours.front(), thin_walls, steep_overhang_contour, steep_overhang_hole);
             // All walls are counter-clockwise initially, so we don't need to reorient it if that's what we want
             if (wall_direction != WallDirection::CounterClockwise) {
@@ -2531,10 +2544,14 @@ std::vector<Polygons> PerimeterGenerator::generate_lower_polygons_series(float w
         return lower_polygons_series;
     }
 
-    // offset expolygon to generate series of polygons
-    for (int i = 0; i < offset_series.size(); i++) {
-        lower_polygons_series.emplace_back(offset(*this->lower_slices, float(scale_(offset_series[i]))));
-    }
+    lower_polygons_series.reserve(2);
+    // offset_series is rounded to float first, exactly like the original loop, so the offsets are bit-identical.
+    lower_polygons_series.emplace_back(offset(*this->lower_slices, float(scale_(offset_series[0]))));
+    // The last offset (0.5 * nozzle_diameter) does not depend on width; all three series share one copy
+    // instead of offsetting the whole lower layer again for every series.
+    if (m_lower_slices_end_offset.empty())
+        m_lower_slices_end_offset = offset(*this->lower_slices, float(scale_(offset_series[1])));
+    lower_polygons_series.emplace_back(m_lower_slices_end_offset);
     return lower_polygons_series;
 }
 

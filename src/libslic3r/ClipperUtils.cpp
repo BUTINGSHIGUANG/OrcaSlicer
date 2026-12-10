@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -476,6 +477,31 @@ double c2_exact_area(const C2::Path64 &path)
 
 int c2_exact_area_sign(const C2::Path64 &path)
 {
+    // Exact int64 fast path. With every vertex within 2^28 of path[0] and at most 64 vertices, each
+    // cross product is < 2^57 and the sum of the 62 terms stays below 2^63, so no intermediate value
+    // can overflow. Anything outside that envelope keeps the 128-bit path.
+    const size_t n = path.size();
+    if (n >= 3 && n <= 64) {
+        const C2::Point64 &p0 = path[0];
+        constexpr int64_t  kCoordGuard = int64_t(1) << 40;
+        constexpr int64_t  kMaxDelta   = int64_t(1) << 28;
+        if (std::llabs(p0.x) <= kCoordGuard && std::llabs(p0.y) <= kCoordGuard) {
+            bool fits = true;
+            for (size_t i = 1; i < n && fits; ++i)
+                fits = std::llabs(path[i].x - p0.x) <= kMaxDelta && std::llabs(path[i].y - p0.y) <= kMaxDelta;
+            if (fits) {
+                int64_t acc = 0;
+                for (size_t i = 1; i + 1 < n; ++i) {
+                    const int64_t dx1 = path[i].x - p0.x;
+                    const int64_t dy1 = path[i].y - p0.y;
+                    const int64_t dx2 = path[i + 1].x - p0.x;
+                    const int64_t dy2 = path[i + 1].y - p0.y;
+                    acc += dx1 * dy2 - dy1 * dx2;
+                }
+                return (acc > 0) - (acc < 0);
+            }
+        }
+    }
     return c2_twice_signed_area_128(path).sign();
 }
 
@@ -666,6 +692,19 @@ ExPolygons c2_to_expolygons(const C2::PolyTree64 &tree)
 template<class TOut>
 void c2_clip(C2::ClipType type, const C2::Paths64 &subject, const C2::Paths64 &clip, C2::FillRule fill, TOut &out)
 {
+    // Cheap semantic shortcuts.  Intersection with no clip is empty, and an empty subject is empty for
+    // intersection / difference.  Union and xor are NOT shortcut for an empty subject: with a non-empty
+    // clip their result is that clip, so they still have to run (union/difference also normalise
+    // overlapping or self-intersecting subjects).
+    const bool empty_subject_is_empty = subject.empty() &&
+        (type == C2::ClipType::Intersection || type == C2::ClipType::Difference || clip.empty());
+    if (empty_subject_is_empty || (type == C2::ClipType::Intersection && clip.empty())) {
+        if constexpr (std::is_same_v<TOut, C2::PolyTree64>)
+            out.Clear();
+        else
+            out.clear();
+        return;
+    }
     C2::Clipper64 clipper;
     // Clipper2 keeps collinear vertices by default, Clipper1 removed them.
     clipper.PreserveCollinear(false);
@@ -2861,6 +2900,11 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
             any_isolated = true;
         }
 
+    // Conflict adjacency between isolated paths that still have an area. Two paths may share one
+    // ClipperOffset::Execute only when their inflated influence boxes are disjoint, so a greedy
+    // colouring of this graph turns "one Execute per isolated path" into "one Execute per colour".
+    std::vector<std::vector<size_t>> conflict(n);
+
     if (n < 16) {
         for (size_t i = 0; i < n; ++i) {
             if (is_clean[i] || isolate[i])
@@ -2877,6 +2921,13 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
                 }
             }
         }
+        for (size_t i = 0; i < n; ++i)
+            if (isolate[i] && area_signs[i] > 0)
+                for (size_t j = i + 1; j < n; ++j)
+                    if (isolate[j] && area_signs[j] > 0 && c2_rects_overlap(inf_bounds[i], inf_bounds[j])) {
+                        conflict[i].push_back(j);
+                        conflict[j].push_back(i);
+                    }
     } else {
         std::vector<C2BBoxNode> nodes;
         nodes.reserve(n);
@@ -2905,6 +2956,25 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
                     return true;
                 });
         }
+        for (size_t i = 0; i < n; ++i) {
+            if (! isolate[i] || area_signs[i] <= 0)
+                continue;
+            const C2::Rect64 &bi = inf_bounds[i];
+            const AABBTreeIndirect::Tree<2, coord_t>::BoundingBox query(
+                Vec2crd(clamp_to_coord(bi.left), clamp_to_coord(bi.top)),
+                Vec2crd(clamp_to_coord(bi.right), clamp_to_coord(bi.bottom)));
+            AABBTreeIndirect::traverse(
+                aabb,
+                AABBTreeIndirect::intersecting(query),
+                [&](const AABBTreeIndirect::Tree<2, coord_t>::Node &node) {
+                    if (node.idx > i && isolate[node.idx] && area_signs[node.idx] > 0 &&
+                        c2_rects_overlap(bi, inf_bounds[node.idx])) {
+                        conflict[i].push_back(node.idx);
+                        conflict[node.idx].push_back(i);
+                    }
+                    return true;
+                });
+        }
     }
 
     if (! any_isolated) {
@@ -2913,14 +2983,41 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
         return true;
     }
 
-    C2::Paths64 batch;
-    C2::Paths64 collected;
-    C2::Paths64 single;
-    size_t      batches_used = 0;
+    // Greedy graph colouring, largest conflict degree first.
+    std::vector<size_t> coloring_order;
+    coloring_order.reserve(n);
+    for (size_t i = 0; i < n; ++i)
+        if (isolate[i] && area_signs[i] > 0)
+            coloring_order.push_back(i);
+    std::sort(coloring_order.begin(), coloring_order.end(), [&conflict](size_t a, size_t b) {
+        return conflict[a].size() > conflict[b].size();
+    });
+    std::vector<int> color(n, -1);
+    int              color_count = 0;
+    for (size_t i : coloring_order) {
+        std::vector<uint8_t> taken(size_t(color_count) + 1, 0);
+        for (size_t j : conflict[i])
+            if (color[j] >= 0 && size_t(color[j]) < taken.size())
+                taken[size_t(color[j])] = 1;
+        int c = 0;
+        while (size_t(c) < taken.size() && taken[size_t(c)])
+            ++c;
+        color[i] = c;
+        if (c + 1 > color_count)
+            color_count = c + 1;
+    }
+
+    C2::Paths64              batch;
+    C2::Paths64              collected;
+    C2::Paths64              single;
+    std::vector<C2::Paths64> color_batches(static_cast<size_t>(color_count));
+    size_t                   batches_used = 0;
     for (size_t i = 0; i < n; ++i) {
         if (! isolate[i]) {
             batch.emplace_back(std::move(paths[i]));
-        } else {
+        } else if (area_signs[i] <= 0) {
+            // Zero-area (self-intersecting / bowtie) paths keep their own Execute, preserving the
+            // existing winding behaviour exactly.
             co.Clear();
             co.AddPath(paths[i], to_c2(joinType), C2::EndType::Polygon);
             co.Execute(delta, single);
@@ -2928,6 +3025,19 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
                 append(collected, std::move(single));
                 ++batches_used;
             }
+        } else {
+            color_batches[size_t(color[i])].emplace_back(std::move(paths[i]));
+        }
+    }
+    for (C2::Paths64 &color_batch : color_batches) {
+        if (color_batch.empty())
+            continue;
+        co.Clear();
+        co.AddPaths(color_batch, to_c2(joinType), C2::EndType::Polygon);
+        co.Execute(delta, single);
+        if (! single.empty()) {
+            append(collected, std::move(single));
+            ++batches_used;
         }
     }
     if (! batch.empty()) {
@@ -3425,6 +3535,8 @@ Polygons c2_offset_lines(PathsProvider &&src, float delta, JoinType joinType, do
 template<class PathsProvider>
 C2::Paths64 c2_clip_paths(const PathsProvider &clip, ApplySafetyOffset do_safety_offset)
 {
+    if (clip.size() == 0)
+        return {};
     if (do_safety_offset == ApplySafetyOffset::No)
         return to_paths64(clip);
     C2::Paths64 out;
@@ -3613,6 +3725,10 @@ static inline Polygons _clipper(ClipType clipType, TSubj &&subject, TClip &&clip
 {
     // Safety offset only allowed on intersection and difference.
     assert(do_safety_offset == ApplySafetyOffset::No || clipType != ctUnion);
+    // An empty subject can only be shortcut for intersection / difference; union and xor of an empty
+    // subject with a non-empty clip return the clip.
+    if (subject.size() == 0 && (clipType == ctIntersection || clipType == ctDifference))
+        return {};
     C2::Paths64 out;
     c2_clip(to_c2(clipType), to_paths64(std::forward<TSubj>(subject)), c2_clip_paths(std::forward<TClip>(clip), do_safety_offset), C2::FillRule::NonZero, out);
     return c2_to_polygons(out);
@@ -3664,11 +3780,7 @@ Slic3r::Polygons intersection(const Slic3r::Surfaces &subject, const Slic3r::ExP
     { return _clipper(ctIntersection, ClipperUtils::SurfacesProvider(subject), ClipperUtils::ExPolygonsProvider(clip), do_safety_offset); }
 // BBS
 Slic3r::Polygons intersection(const Slic3r::Polygons& subject, const Slic3r::Polygon& clip, ApplySafetyOffset do_safety_offset)
-{
-    Slic3r::Polygons clip_temp;
-    clip_temp.push_back(clip);
-    return intersection(subject, clip_temp, do_safety_offset);
-}
+    { return _clipper(ctIntersection, ClipperUtils::PolygonsProvider(subject), ClipperUtils::SinglePathProvider(clip.points), do_safety_offset); }
 
 Slic3r::Polygons union_(const Slic3r::Polygons &subject)
     { return _clipper(ctUnion, ClipperUtils::PolygonsProvider(subject), ClipperUtils::EmptyPathsProvider(), ApplySafetyOffset::No); }
@@ -3682,19 +3794,24 @@ Slic3r::Polygons union_(const Slic3r::Polygons &subject, const PolyFillType fill
 }
 
 Slic3r::Polygons union_(const Slic3r::Polygons &subject, const Slic3r::Polygons &subject2)
-    {
-        // BBS
-        Polygons polys = subject;
-        for (const Polygon& poly : subject2)
-            polys.push_back(poly);
-        return union_(polys);
-    }
+{
+    // BBS: build the combined C2::Paths64 directly; the old code deep-copied both Polygons first.
+    C2::Paths64 paths = to_paths64(ClipperUtils::PolygonsProvider(subject));
+    append(paths, to_paths64(ClipperUtils::PolygonsProvider(subject2)));
+    C2::Paths64 out;
+    c2_clip(C2::ClipType::Union, paths, {}, C2::FillRule::NonZero, out);
+    return c2_to_polygons(out);
+}
 
 // Clipper2 builds the PolyTree in one pass without Clipper1's slowdown on shared edges (#117).
 template <typename TSubject, typename TClip>
 static ExPolygons _clipper_ex(ClipType clipType, TSubject &&subject,  TClip &&clip, ApplySafetyOffset do_safety_offset, PolyFillType fill_type = pftNonZero)
 {
     assert(do_safety_offset == ApplySafetyOffset::No || clipType != ctUnion);
+    // An empty subject can only be shortcut for intersection / difference; union and xor of an empty
+    // subject with a non-empty clip return the clip.
+    if (subject.size() == 0 && (clipType == ctIntersection || clipType == ctDifference))
+        return {};
     C2::PolyTree64 out;
     c2_clip(to_c2(clipType), to_paths64(std::forward<TSubject>(subject)), c2_clip_paths(std::forward<TClip>(clip), do_safety_offset), to_c2(fill_type), out);
     return c2_to_expolygons(out);

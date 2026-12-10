@@ -101,6 +101,8 @@ public:
     std::vector<Polygons>       m_lower_polygons_series;
     std::vector<Polygons>       m_external_lower_polygons_series;
     std::vector<Polygons>       m_smaller_external_lower_polygons_series;
+    // Width-independent last offset of every lower-polygons series, computed once per generator.
+    Polygons                    m_lower_slices_end_offset;
 
     bool                                            has_fuzzy_skin = false;
     bool                                            has_fuzzy_hole = false;

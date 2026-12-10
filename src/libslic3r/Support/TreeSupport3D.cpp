@@ -803,10 +803,16 @@ static std::optional<std::pair<Point, size_t>> polyline_sample_next_point_at_dis
     Polygons ret = safe_union(me); // ensure sane input
 
     // Trim the collision polygons with the region of interest for diff() efficiency.
+    // The trim depends on ret only through a width-independent bound, so memoise it once: an empty
+    // trim used to be recomputed on every step because "empty" was the cache-miss marker.
     Polygons collision_trimmed_buffer;
-    auto collision_trimmed = [&collision_trimmed_buffer, &collision, &ret, distance]() -> const Polygons& {
-        if (collision_trimmed_buffer.empty() && ! collision.empty())
-            collision_trimmed_buffer = ClipperUtils::clip_clipper_polygons_with_subject_bbox(collision, get_extents(ret).inflated(std::max((coord_t)0, distance) + SCALED_EPSILON));
+    bool     collision_trimmed_ready = false;
+    auto collision_trimmed = [&collision_trimmed_buffer, &collision_trimmed_ready, &collision, &ret, distance]() -> const Polygons& {
+        if (! collision_trimmed_ready) {
+            if (! collision.empty())
+                collision_trimmed_buffer = ClipperUtils::clip_clipper_polygons_with_subject_bbox(collision, get_extents(ret).inflated(std::max((coord_t)0, distance) + SCALED_EPSILON));
+            collision_trimmed_ready = true;
+        }
         return collision_trimmed_buffer;
     };
 
@@ -840,7 +846,11 @@ static std::optional<std::pair<Point, size_t>> polyline_sample_next_point_at_dis
     }
     // offset in steps
     for (int i = 0; i < steps; ++ i) {
-        ret = diff(offset(ret, step_size, jtRound, scaled<float>(0.01)), collision_trimmed());
+        ret = offset(ret, step_size, jtRound, scaled<float>(0.01));
+        // diff() with an empty clip only re-normalises the offset output, which ClipperOffset already
+        // returns normalised, so the call is skipped when nothing can collide.
+        if (! collision_trimmed().empty())
+            ret = diff(ret, collision_trimmed());
         // ensure that if many offsets are done the performance does not suffer extremely by the new vertices of jtRound.
         if (i % 10 == 7)
             ret = polygons_simplify(ret, scaled<double>(0.015), polygons_strictly_simple);
@@ -851,8 +861,12 @@ static std::optional<std::pair<Point, size_t>> polyline_sample_next_point_at_dis
         ret = offset(ret, distance - steps * step_size, jtRound, scaled<float>(0.01));
     ret = polygons_simplify(ret, scaled<double>(0.015), polygons_strictly_simple);
 
-    if (do_final_difference)
-        ret = diff(ret, collision_trimmed());
+    if (do_final_difference) {
+        const Polygons &final_collision = collision_trimmed();
+        // diff() returns normalised, non-overlapping polygons, so the trailing union_() is redundant.
+        if (! final_collision.empty())
+            return diff(ret, final_collision);
+    }
     return union_(ret);
 }
 
