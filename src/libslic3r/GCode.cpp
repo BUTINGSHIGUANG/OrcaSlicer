@@ -8365,6 +8365,7 @@ std::string GCode::_extrude(const ExtrusionPath& path, std::string description, 
         m_layer != nullptr &&
         !m_layer->layer_interlocking.interface_weld_zones.empty() &&
         !is_bridge(path.role()) &&
+        !is_external_perimeter(path.role()) &&
         path.role() != erSupportMaterial &&
         path.role() != erSupportMaterialInterface &&
         path.role() != erSupportTransition &&

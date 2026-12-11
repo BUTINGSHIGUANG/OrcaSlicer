@@ -140,6 +140,7 @@ std::vector<ContactColumn> track_and_regularize_columns(
             node.depth_b_mm         = sample.metrics.depth_b_mm;
             node.total_thickness_mm = sample.metrics.total_thickness_mm;
             node.seam_span_mm       = sample.metrics.seam_span_mm;
+            node.local_gap_mm       = sample.metrics.local_gap_mm;
 
             if (best_active_pos != size_t(-1)) {
                 col_claimed[best_active_pos] = true;
@@ -165,13 +166,16 @@ std::vector<ContactColumn> track_and_regularize_columns(
         if (n == 0)
             continue;
 
-        std::vector<double> raw_da(n), raw_db(n), raw_t(n), raw_w(n);
+        std::vector<double> raw_da(n), raw_db(n), raw_t(n), raw_w(n), raw_gap(n);
         for (size_t i = 0; i < n; ++i) {
-            raw_da[i] = col.nodes[i].depth_a_mm;
-            raw_db[i] = col.nodes[i].depth_b_mm;
-            raw_t[i]  = col.nodes[i].total_thickness_mm;
-            raw_w[i]  = col.nodes[i].seam_span_mm;
+            raw_da[i]  = col.nodes[i].depth_a_mm;
+            raw_db[i]  = col.nodes[i].depth_b_mm;
+            raw_t[i]   = col.nodes[i].total_thickness_mm;
+            raw_w[i]   = col.nodes[i].seam_span_mm;
+            raw_gap[i] = col.nodes[i].local_gap_mm;
         }
+        std::sort(raw_gap.begin(), raw_gap.end());
+        col.median_gap_mm = raw_gap[n / 2];
         for (size_t i = 0; i < n; ++i) {
             col.nodes[i].depth_a_mm         = sliding_median(raw_da, i, 2);
             col.nodes[i].depth_b_mm         = sliding_median(raw_db, i, 2);

@@ -376,13 +376,231 @@ void merge_adjacent_runs_1d(std::vector<OwnerRun1D> &runs, bool is_loop)
     runs = std::move(merged);
 }
 
+void snap_outer_transitions_to_concave_corners(std::vector<OwnerRun1D> &runs,
+                                             const ExtrusionPaths    &subpaths,
+                                             bool                     is_loop,
+                                             const ExPolygons        &silhouette)
+{
+    if (runs.size() < 2 || silhouette.empty())
+        return;
+
+    std::vector<SubSeg1D> segs;
+    size_t                total_segs = 0;
+    for (const OwnerRun1D &r : runs)
+        total_segs += r.segs.size();
+    segs.reserve(total_segs);
+    for (const OwnerRun1D &r : runs) {
+        for (SubSeg1D s : r.segs) {
+            s.owner = r.owner;
+            segs.emplace_back(std::move(s));
+        }
+    }
+
+    const size_t N = segs.size();
+    if (N < 3)
+        return;
+
+    const double max_conn_gap = double(scale_(0.05));
+    for (size_t i = 0; i + 1 < N; ++i) {
+        if (std::hypot(double(segs[i + 1].a.x() - segs[i].b.x()), double(segs[i + 1].a.y() - segs[i].b.y())) > max_conn_gap)
+            return;
+    }
+    if (is_loop && std::hypot(double(segs[0].a.x() - segs[N - 1].b.x()), double(segs[0].a.y() - segs[N - 1].b.y())) > max_conn_gap)
+        return;
+
+    std::vector<double> cum_s(N + 1, 0.0);
+    for (size_t i = 0; i < N; ++i)
+        cum_s[i + 1] = cum_s[i] + segs[i].len;
+    const double total_L = cum_s[N];
+    if (total_L < double(scale_(2.0)))
+        return;
+
+    std::vector<BoundingBox> sil_bbs;
+    sil_bbs.reserve(silhouette.size());
+    for (const ExPolygon &ex : silhouette)
+        sil_bbs.push_back(get_extents(ex));
+    auto sil_contains = [&](const Point &p) -> bool {
+        for (size_t i = 0; i < silhouette.size(); ++i)
+            if (sil_bbs[i].contains(p) && silhouette[i].contains(p))
+                return true;
+        return false;
+    };
+
+    auto sample_arc = [&](double s, Point &out) -> bool {
+        if (is_loop) {
+            s = std::fmod(s, total_L);
+            if (s < 0.0)
+                s += total_L;
+        } else if (s < 0.0 || s > total_L) {
+            return false;
+        }
+        auto   it  = std::upper_bound(cum_s.begin(), cum_s.end(), s);
+        size_t idx = (it == cum_s.begin()) ? 0 : size_t((it - cum_s.begin()) - 1);
+        if (idx >= N)
+            idx = N - 1;
+        const double seg_l = segs[idx].len;
+        const double f     = (seg_l > 1e-9) ? std::clamp((s - cum_s[idx]) / seg_l, 0.0, 1.0) : 0.0;
+        out = Point(coord_t(std::llround(double(segs[idx].a.x()) + f * double(segs[idx].b.x() - segs[idx].a.x()))),
+                    coord_t(std::llround(double(segs[idx].a.y()) + f * double(segs[idx].b.y() - segs[idx].a.y()))));
+        return true;
+    };
+
+    struct TransitionInfo
+    {
+        size_t t_idx { 0 };
+        int    owner_prev { -1 };
+        int    owner_next { -1 };
+        double prev_len { 0.0 };
+        double next_len { 0.0 };
+    };
+    std::vector<TransitionInfo> transitions;
+    const size_t                start_i = is_loop ? 0 : 1;
+    for (size_t i = start_i; i < N; ++i) {
+        const size_t prev_i = (i + N - 1) % N;
+        if (segs[prev_i].owner == segs[i].owner)
+            continue;
+        const int ow_prev = segs[prev_i].owner;
+        const int ow_next = segs[i].owner;
+        double    p_len   = 0.0;
+        for (size_t step = 0, k = prev_i; step < N && segs[k].owner == ow_prev; ++step, k = (k + N - 1) % N)
+            p_len += segs[k].len;
+        double n_len = 0.0;
+        for (size_t step = 0, k = i; step < N && segs[k].owner == ow_next; ++step, k = (k + 1) % N)
+            n_len += segs[k].len;
+        transitions.push_back(TransitionInfo { i, ow_prev, ow_next, p_len, n_len });
+    }
+    if (transitions.empty())
+        return;
+
+    const double chord     = double(scale_(0.35));
+    const double min_seg_d = double(scale_(0.08));
+    const double min_ang   = 0.488692; // 28 deg
+
+    struct SnapEdit
+    {
+        size_t t_idx { 0 };
+        size_t best_v { 0 };
+        double delta_s { 0.0 };
+        int    owner_prev { -1 };
+        int    owner_next { -1 };
+    };
+    std::vector<SnapEdit> edits;
+    for (const TransitionInfo &tr : transitions) {
+        const double max_snap = std::min(double(scale_(0.60)), 0.40 * std::min(tr.prev_len, tr.next_len));
+        if (max_snap < double(scale_(0.05)))
+            continue;
+
+        const double s_t          = cum_s[tr.t_idx];
+        size_t       best_v       = tr.t_idx;
+        double       best_ang     = min_ang;
+        double       best_delta_s = 0.0;
+        bool         found        = false;
+
+        for (size_t v_idx = start_i; v_idx < N; ++v_idx) {
+            double delta_s = cum_s[v_idx] - s_t;
+            if (is_loop) {
+                if (delta_s > 0.5 * total_L)
+                    delta_s -= total_L;
+                else if (delta_s < -0.5 * total_L)
+                    delta_s += total_L;
+            }
+            if (std::abs(delta_s) > max_snap)
+                continue;
+
+            const double s_v = cum_s[v_idx];
+            Point        p_before, p_after;
+            if (! sample_arc(s_v - chord, p_before) || ! sample_arc(s_v + chord, p_after))
+                continue;
+
+            const Point  &P   = segs[v_idx].a;
+            const double  v1x = double(P.x() - p_before.x());
+            const double  v1y = double(P.y() - p_before.y());
+            const double  v2x = double(p_after.x() - P.x());
+            const double  v2y = double(p_after.y() - P.y());
+            const double  n1  = std::hypot(v1x, v1y);
+            const double  n2  = std::hypot(v2x, v2y);
+            if (n1 < min_seg_d || n2 < min_seg_d)
+                continue;
+
+            const double u1x = v1x / n1;
+            const double u1y = v1y / n1;
+            const double u2x = v2x / n2;
+            const double u2y = v2y / n2;
+            const double ang = std::acos(std::clamp(u1x * u2x + u1y * u2y, -1.0, 1.0));
+            if (ang < min_ang)
+                continue;
+
+            const double bx    = -u1x + u2x;
+            const double by    = -u1y + u2y;
+            const double bnorm = std::hypot(bx, by);
+            if (bnorm < 1e-6)
+                continue;
+            const double ux = bx / bnorm;
+            const double uy = by / bnorm;
+
+            const double half_w  = std::max(double(scale_(0.15)), 0.5 * double(scale_(subpaths[segs[v_idx].subpath_idx].width)));
+            const double probe_d = half_w / std::max(0.35, std::cos(0.5 * ang)) + double(scale_(0.12));
+            const double in_d    = double(scale_(0.12));
+            const Point  q_out(coord_t(std::llround(double(P.x()) + ux * probe_d)), coord_t(std::llround(double(P.y()) + uy * probe_d)));
+            const Point  q_in(coord_t(std::llround(double(P.x()) - ux * in_d)), coord_t(std::llround(double(P.y()) - uy * in_d)));
+            if (sil_contains(q_out) || ! sil_contains(q_in))
+                continue;
+
+            const bool better = ! found || (ang > best_ang + 0.03) ||
+                (std::abs(ang - best_ang) <= 0.03 && std::abs(delta_s) < std::abs(best_delta_s));
+            if (better) {
+                found        = true;
+                best_ang     = ang;
+                best_v       = v_idx;
+                best_delta_s = delta_s;
+            }
+        }
+
+        if (found && best_v != tr.t_idx)
+            edits.push_back(SnapEdit { tr.t_idx, best_v, best_delta_s, tr.owner_prev, tr.owner_next });
+    }
+
+    if (edits.empty())
+        return;
+
+    for (const SnapEdit &ed : edits) {
+        if (ed.delta_s < 0.0) {
+            size_t k = ed.best_v;
+            for (size_t step = 0; step < N && k != ed.t_idx; ++step, k = (k + 1) % N)
+                segs[k].owner = ed.owner_next;
+        } else if (ed.delta_s > 0.0) {
+            size_t k = ed.t_idx;
+            for (size_t step = 0; step < N && k != ed.best_v; ++step, k = (k + 1) % N)
+                segs[k].owner = ed.owner_prev;
+        }
+    }
+
+    std::vector<OwnerRun1D> snapped;
+    snapped.reserve(runs.size());
+    for (SubSeg1D &seg : segs) {
+        if (! snapped.empty() && snapped.back().owner == seg.owner) {
+            snapped.back().total_len += seg.len;
+            snapped.back().segs.emplace_back(std::move(seg));
+        } else {
+            OwnerRun1D run;
+            run.owner     = seg.owner;
+            run.total_len = seg.len;
+            run.segs.emplace_back(std::move(seg));
+            snapped.emplace_back(std::move(run));
+        }
+    }
+    merge_adjacent_runs_1d(snapped, is_loop);
+    runs = std::move(snapped);
+}
+
 // Partition every extrusion entity in `src` exactly ONCE across all cluster regions using
 // 1D boundary intersection, A-B-A short-fragment absorption, and angle-independent 1D trim.
 void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src,
                                       const ClusterDomainSet                 &outer_ds,
                                       const ClusterDomainSet                 &inner_ds,
                                       bool                                    use_inner_for_all,
-                                      std::vector<ExtrusionEntityCollection*> &out_by_slot)
+                                      std::vector<ExtrusionEntityCollection*> &out_by_slot,
+                                      const ExPolygons                       *silhouette = nullptr)
 {
     auto same_point_approx = [](const Point &a, const Point &b) -> bool {
         return std::abs(a.x() - b.x()) <= 4 && std::abs(a.y() - b.y()) <= 4;
@@ -485,8 +703,8 @@ void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src
         }
 
         // 1D short-fragment & A-B-A dash absorption so thin B slivers inside A never survive.
-        const double aba_max_len  = double(scale_(is_outer ? 0.50 : 3.00));
-        const double stub_max_len = double(scale_(is_outer ? 0.50 : 0.80));
+        const double aba_max_len  = double(scale_(is_outer ? 0.18 : 3.00));
+        const double stub_max_len = double(scale_(is_outer ? 0.18 : 0.80));
         while (runs.size() >= 2) {
             bool changed = false;
             const size_t n = runs.size();
@@ -533,6 +751,9 @@ void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src
             if (! changed)
                 break;
         }
+
+        if (is_outer && runs.size() >= 2 && silhouette != nullptr && ! silhouette->empty())
+            snap_outer_transitions_to_concave_corners(runs, subpaths, is_loop, *silhouette);
 
         if (runs.size() == 1) {
             const int dom_idx = runs[0].owner;
@@ -606,7 +827,7 @@ void partition_cluster_extrusions_1d(const ExtrusionEntityCollection        &src
                 child_cols[s]          = new ExtrusionEntityCollection();
                 child_cols[s]->no_sort = sub_coll->no_sort;
             }
-            partition_cluster_extrusions_1d(*sub_coll, outer_ds, inner_ds, use_inner_for_all, child_cols);
+            partition_cluster_extrusions_1d(*sub_coll, outer_ds, inner_ds, use_inner_for_all, child_cols, silhouette);
             for (size_t s = 0; s < out_by_slot.size(); ++s) {
                 if (child_cols[s]->empty())
                     delete child_cols[s];
@@ -998,9 +1219,9 @@ void LayerRegion::make_perimeters_for_silhouette_cluster(Layer &layer, const std
         build_cluster_domain_set(outer_ds, all_outer_seam);
         build_cluster_domain_set(inner_ds, all_inner_seam);
 
-        partition_cluster_extrusions_1d(u_perimeters, outer_ds, inner_ds, false, grp_perim_out);
+        partition_cluster_extrusions_1d(u_perimeters, outer_ds, inner_ds, false, grp_perim_out, &rep_part->combined_silhouette);
         if (! u_thin_fills.entities.empty())
-            partition_cluster_extrusions_1d(u_thin_fills, outer_ds, inner_ds, true, grp_thin_out);
+            partition_cluster_extrusions_1d(u_thin_fills, outer_ds, inner_ds, true, grp_thin_out, nullptr);
 
         for (int r_idx : grp) {
             LayerRegion *layerm = layer.regions()[size_t(r_idx)];

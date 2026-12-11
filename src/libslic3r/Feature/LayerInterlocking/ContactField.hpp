@@ -28,7 +28,13 @@ struct ContactMetrics
     double    depth_b_mm { 0. };
     double    total_thickness_mm { 0. };
     double    seam_span_mm { 0. };
+    double    local_gap_mm { 0. }; // Measured minimum local CAD gap between slices_a and slices_b across zone
 };
+
+// Build a locally bridged closed union that only keeps bridge fill pieces pinched between >= 2 distinct members.
+ExPolygons build_safe_closed_union(const std::vector<ExPolygons> &members,
+                                   const ExPolygons              &contacts,
+                                   coord_t                        effective_gap_distance);
 
 // Build the coordinate-free contact field and locally gap-bridged closed union for one layer pair.
 PairLayerField build_pair_layer_field(const ExPolygons &slices_a,

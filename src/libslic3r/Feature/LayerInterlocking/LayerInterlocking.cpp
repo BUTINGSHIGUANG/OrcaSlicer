@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -240,6 +242,7 @@ struct PairContactRecord
     BodyLayerKey a_key;
     BodyLayerKey b_key;
     ExPolygons   raw_contact;
+    coord_t      eff_distance { 0 };
 };
 
 struct ColumnShiftRequest
@@ -357,6 +360,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 layer->reset_layer_interlocking_overlay();
     }
 
+    const auto t_start = std::chrono::steady_clock::now();
     const coord_t detect_distance  = std::max<coord_t>(settings.distance, coord_t(SCALED_EPSILON));
     const coord_t contact_distance = std::max<coord_t>(settings.distance, coord_t(scale_(0.04)));
 
@@ -398,7 +402,18 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             std::vector<PairLayerField> fields(n_matched);
             std::vector<std::vector<ContactSliceSample>> samples_per_layer(n_matched);
 
+            auto clip_with_bbox = [](const ExPolygons &src, const BoundingBox &win_bb, const ExPolygons &win) -> ExPolygons {
+                if (src.empty() || win.empty() || ! win_bb.defined)
+                    return {};
+                ExPolygons sub;
+                for (const ExPolygon &ex : src)
+                    if (get_extents(ex).overlap(win_bb))
+                        sub.push_back(ex);
+                return sub.empty() ? ExPolygons{} : intersection_ex(sub, win);
+            };
+
             bool any_contact = false;
+            BoundingBox pair_contact_bb;
             for (size_t m_idx = 0; m_idx < n_matched; ++m_idx) {
                 throw_if_canceled();
                 const Layer &la = *body_layer(body_a, matched[m_idx].first);
@@ -440,15 +455,8 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 }
                 fields[m_idx].raw_contact  = std::move(connected_zones);
                 fields[m_idx].contact_bbox = get_extents(fields[m_idx].raw_contact);
+                pair_contact_bb.merge(fields[m_idx].contact_bbox);
                 any_contact                = true;
-
-                const long long zb  = z_bucket_key(0.5 * (la.print_z + lb.print_z));
-                WorldSliceContext &ctx = z_buckets[zb];
-                const BodyLayerKey ka(first, matched[m_idx].first);
-                const BodyLayerKey kb(second, matched[m_idx].second);
-                ensure_node(ctx, ka);
-                ensure_node(ctx, kb);
-                ctx.pair_contacts.push_back(PairContactRecord { ka, kb, fields[m_idx].raw_contact });
 
                 for (const ExPolygon &zone : fields[m_idx].raw_contact) {
                     ContactSliceSample sample;
@@ -463,20 +471,128 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             if (! any_contact)
                 continue;
 
+            BoundingBox pair_win_bb = pair_contact_bb;
+            if (pair_win_bb.defined)
+                pair_win_bb.offset(coordf_t(std::max(contact_distance, settings.extension) + coord_t(scale_(2.5))));
+            ExPolygons pair_win_ex;
+            if (pair_win_bb.defined) {
+                Polygon p;
+                p.points = {
+                    Point(pair_win_bb.min.x(), pair_win_bb.min.y()),
+                    Point(pair_win_bb.max.x(), pair_win_bb.min.y()),
+                    Point(pair_win_bb.max.x(), pair_win_bb.max.y()),
+                    Point(pair_win_bb.min.x(), pair_win_bb.max.y())
+                };
+                pair_win_ex.emplace_back(std::move(p));
+            }
+            std::vector<bool>       raw_near_computed(n_matched, false);
+            std::vector<ExPolygons> raw_near_cache(n_matched);
+            auto get_raw_near = [&](size_t idx) -> const ExPolygons& {
+                if (! raw_near_computed[idx]) {
+                    raw_near_computed[idx] = true;
+                    if (! pair_win_ex.empty()) {
+                        ExPolygons a_loc = clip_with_bbox(slices_a_all[idx], pair_win_bb, pair_win_ex);
+                        ExPolygons b_loc = clip_with_bbox(slices_b_all[idx], pair_win_bb, pair_win_ex);
+                        if (! b_loc.empty())
+                            expolygons_append(a_loc, std::move(b_loc));
+                        if (! a_loc.empty())
+                            raw_near_cache[idx] = union_ex(a_loc);
+                    }
+                }
+                return raw_near_cache[idx];
+            };
+            auto local_raw_union = [&](size_t idx, const BoundingBox &win_bb, const ExPolygons &win) -> ExPolygons {
+                if (idx >= n_matched || win.empty())
+                    return {};
+                return clip_with_bbox(get_raw_near(idx), win_bb, win);
+            };
+            auto local_pair_union = [&](size_t idx, const BoundingBox &win_bb, const ExPolygons &win) -> ExPolygons {
+                if (idx >= n_matched || win.empty())
+                    return {};
+                if (! u_closed_all[idx].empty())
+                    return clip_with_bbox(u_closed_all[idx], win_bb, win);
+                return clip_with_bbox(get_raw_near(idx), win_bb, win);
+            };
+
             ++pair_count;
             std::vector<ContactColumn> columns = track_and_regularize_columns(samples_per_layer, contact_distance);
             total_columns += columns.size();
 
-            // Cache 1-layer visible skin Z-protection mask M_Z per matched layer.
+            // Cache 1-layer visible skin Z-protection mask M_Z and slope guard per matched layer.
             std::vector<bool>       mz_computed(n_matched, false);
             std::vector<ExPolygons> mz_cache(n_matched);
+            std::vector<bool>       slope_computed(n_matched, false);
+            std::vector<ExPolygons> slope_guard_cache(n_matched);
+
+            const bool has_one_wall_top =
+                body_a.object->printing_region(body_a.region_index).config().only_one_wall_top.value ||
+                body_b.object->printing_region(body_b.region_index).config().only_one_wall_top.value;
 
             for (const ContactColumn &col : columns) {
+                const bool    zero_gap_col    = (col.median_gap_mm <= 0.03);
+                const double  max_node_gap_mm = zero_gap_col ? 0.05 : (col.median_gap_mm + 0.20);
+                const coord_t col_eff_dist    = contact_distance;
+
+                std::unordered_set<size_t> active_m_idxs;
+                active_m_idxs.reserve(col.nodes.size());
+                for (const ColumnLayerNode &node : col.nodes) {
+                    if (node.local_gap_mm <= max_node_gap_mm)
+                        active_m_idxs.insert(node.match_idx);
+                }
+
                 for (const ColumnLayerNode &node : col.nodes) {
                     throw_if_canceled();
+                    if (node.local_gap_mm > max_node_gap_mm)
+                        continue;
+
                     const size_t m_idx = node.match_idx;
                     const Layer &la    = *body_layer(body_a, node.layer_a);
                     const Layer &lb    = *body_layer(body_b, node.layer_b);
+
+                    // V3.5.1 Per-zone exposed top/bottom skin detection:
+                    // Check adjacent layers using active closed unions when contiguous (preserving
+                    // interior STL facet bridges), and raw silhouettes with a tight 0.02 mm pad
+                    // when the adjacent layer has an air gap or terminates.
+                    const ExPolygons  zone_win     = offset_ex(node.zone, float(col_eff_dist + coord_t(scale_(0.80))));
+                    const BoundingBox zone_win_bb  = get_extents(zone_win);
+                    const bool has_active_below    = (m_idx > 0) && (active_m_idxs.count(m_idx - 1) > 0);
+                    const bool has_active_above    = (m_idx + 1 < n_matched) && (active_m_idxs.count(m_idx + 1) > 0);
+                    const ExPolygons u_below_chk   = (m_idx > 0) ?
+                        (has_active_below ? local_pair_union(m_idx - 1, zone_win_bb, zone_win) : local_raw_union(m_idx - 1, zone_win_bb, zone_win)) :
+                        ExPolygons{};
+                    const ExPolygons u_above_chk   = (m_idx + 1 < n_matched) ?
+                        (has_active_above ? local_pair_union(m_idx + 1, zone_win_bb, zone_win) : local_raw_union(m_idx + 1, zone_win_bb, zone_win)) :
+                        ExPolygons{};
+                    const coord_t pad_below        = has_active_below ? coord_t(scale_(0.10)) : coord_t(scale_(0.02));
+                    const coord_t pad_above        = has_active_above ? coord_t(scale_(0.10)) : coord_t(scale_(0.02));
+                    const double  zone_area        = area(node.zone);
+                    const double  exp_ratio_bot    = has_active_below ? 0.35 : 0.12;
+                    const double  exp_ratio_top    = has_active_above ? 0.35 : 0.12;
+                    const bool    zone_exposed_bot = u_below_chk.empty() ||
+                        (zone_area > 0.0 && area(diff_ex(ExPolygons { node.zone }, offset_ex(u_below_chk, float(pad_below)))) >= exp_ratio_bot * zone_area);
+                    const bool    zone_exposed_top = u_above_chk.empty() ||
+                        (zone_area > 0.0 && area(diff_ex(ExPolygons { node.zone }, offset_ex(u_above_chk, float(pad_above)))) >= exp_ratio_top * zone_area);
+
+                    if (zone_exposed_bot || zone_exposed_top) {
+                        if (zero_gap_col)
+                            continue;
+                        const long long zb = z_bucket_key(0.5 * (la.print_z + lb.print_z));
+                        WorldSliceContext &ctx = z_buckets[zb];
+                        const BodyLayerKey ka(first, node.layer_a);
+                        const BodyLayerKey kb(second, node.layer_b);
+                        ensure_node(ctx, ka);
+                        ensure_node(ctx, kb);
+                        ctx.pair_contacts.push_back(PairContactRecord { ka, kb, ExPolygons { node.zone }, col_eff_dist });
+                        continue;
+                    }
+
+                    const long long zb = z_bucket_key(0.5 * (la.print_z + lb.print_z));
+                    WorldSliceContext &ctx = z_buckets[zb];
+                    const BodyLayerKey ka(first, node.layer_a);
+                    const BodyLayerKey kb(second, node.layer_b);
+                    ensure_node(ctx, ka);
+                    ensure_node(ctx, kb);
+                    ctx.pair_contacts.push_back(PairContactRecord { ka, kb, ExPolygons { node.zone }, col_eff_dist });
 
                     if (! mz_computed[m_idx]) {
                         mz_computed[m_idx] = true;
@@ -506,17 +622,60 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                     meta_b.inner_pass_erode = region_inner_pass_erode(lb, body_b);
 
                     if (! mz_cache[m_idx].empty() && node.seam_span_mm >= 1.0) {
-                        const long long zb = z_bucket_key(0.5 * (la.print_z + lb.print_z));
-                        ColumnShiftRequest req;
-                        req.body_a_idx = first;
-                        req.body_b_idx = second;
-                        req.layer_a    = node.layer_a;
-                        req.layer_b    = node.layer_b;
-                        req.node       = node;
-                        req.meta_a     = meta_a;
-                        req.meta_b     = meta_b;
-                        req.m_z        = mz_cache[m_idx];
-                        z_buckets[zb].shift_requests.emplace_back(std::move(req));
+                        if (! slope_computed[m_idx]) {
+                            slope_computed[m_idx] = true;
+                            // V3.5 Slope-aware XY skin guard: computed once per layer around contact_bbox.
+                            // Only triggers on sloped/curved exterior steps where adjacent layers shift horizontally;
+                            // zero effect on vertical walls.
+                            BoundingBox zwin_bb = fields[m_idx].contact_bbox;
+                            zwin_bb.offset(coordf_t(settings.extension + coord_t(scale_(2.0))));
+                            Polygon zwin_poly;
+                            zwin_poly.points = {
+                                Point(zwin_bb.min.x(), zwin_bb.min.y()),
+                                Point(zwin_bb.max.x(), zwin_bb.min.y()),
+                                Point(zwin_bb.max.x(), zwin_bb.max.y()),
+                                Point(zwin_bb.min.x(), zwin_bb.max.y())
+                            };
+                            const ExPolygons zwin_ex { ExPolygon(std::move(zwin_poly)) };
+                            const ExPolygons u_cur_loc  = local_pair_union(m_idx, zwin_bb, zwin_ex);
+                            const ExPolygons u_prev_loc = (m_idx > 0) ? local_pair_union(m_idx - 1, zwin_bb, zwin_ex) : ExPolygons{};
+                            const ExPolygons u_next_loc = (m_idx + 1 < n_matched) ? local_pair_union(m_idx + 1, zwin_bb, zwin_ex) : ExPolygons{};
+                            if (! u_cur_loc.empty() && ! u_prev_loc.empty() && ! u_next_loc.empty()) {
+                                const ExPolygons u_both     = intersection_ex(u_prev_loc, u_next_loc);
+                                const ExPolygons slope_band = u_both.empty() ? ExPolygons{} :
+                                    opening_ex(diff_ex(u_cur_loc, u_both), float(scale_(0.04)));
+                                if (! slope_band.empty()) {
+                                    const coord_t outer_w       = std::max(meta_a.outer_line_width, meta_b.outer_line_width);
+                                    const coord_t inner_w       = std::max(meta_a.inner_line_width, meta_b.inner_line_width);
+                                    const coord_t r_slope_guard = outer_w + coord_t(scale_(0.22));
+                                    ExPolygons    guard         = offset_ex(slope_band, float(r_slope_guard));
+                                    if (has_one_wall_top) {
+                                        const ExPolygons top_step = opening_ex(diff_ex(u_cur_loc, u_next_loc), float(scale_(0.14)));
+                                        if (! top_step.empty()) {
+                                            expolygons_append(guard, offset_ex(top_step, float(outer_w + inner_w)));
+                                            guard = union_ex(guard);
+                                        }
+                                    }
+                                    slope_guard_cache[m_idx] = std::move(guard);
+                                }
+                            }
+                        }
+
+                        ExPolygons effective_mz = slope_guard_cache[m_idx].empty() ?
+                            mz_cache[m_idx] : diff_ex(mz_cache[m_idx], slope_guard_cache[m_idx]);
+
+                        if (! effective_mz.empty()) {
+                            ColumnShiftRequest req;
+                            req.body_a_idx = first;
+                            req.body_b_idx = second;
+                            req.layer_a    = node.layer_a;
+                            req.layer_b    = node.layer_b;
+                            req.node       = node;
+                            req.meta_a     = meta_a;
+                            req.meta_b     = meta_b;
+                            req.m_z        = std::move(effective_mz);
+                            ctx.shift_requests.emplace_back(std::move(req));
+                        }
                     }
                 }
             }
@@ -525,6 +684,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
 
     if (z_buckets.empty())
         return false;
+
+    const auto t_stage1 = std::chrono::steady_clock::now();
+    BOOST_LOG_TRIVIAL(info) << "Layer interlocking V3 Stage 1 finished in "
+                            << std::chrono::duration<double>(t_stage1 - t_start).count()
+                            << "s (pairs=" << pair_count << ", cols=" << total_columns << ").";
 
     // Stage 2: Per Z-bucket Connected Silhouette Cluster Partitioning & Single-Pass Apply.
     size_t cluster_total = 0;
@@ -580,16 +744,21 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 global_to_local[m_indices[m]] = m;
 
             ExPolygons cluster_contacts;
+            coord_t    cluster_eff_dist = coord_t(scale_(0.04));
             for (const PairContactRecord &rec : ctx.pair_contacts) {
                 const size_t ga = ctx.node_pos.at(rec.a_key);
-                if (find_root(ga) == comp_root)
+                if (find_root(ga) == comp_root) {
                     expolygons_append(cluster_contacts, rec.raw_contact);
+                    if (rec.eff_distance > cluster_eff_dist)
+                        cluster_eff_dist = rec.eff_distance;
+                }
             }
             if (cluster_contacts.empty())
                 continue;
-            cluster_contacts = union_ex(cluster_contacts);
+            cluster_contacts              = union_ex(cluster_contacts);
+            cluster_eff_dist              = std::min(cluster_eff_dist, contact_distance);
             const BoundingBox contacts_bb = get_extents(cluster_contacts);
-            const ExPolygons contact_reach = offset_ex(cluster_contacts, float(contact_distance));
+            const ExPolygons contact_reach = offset_ex(cluster_contacts, float(cluster_eff_dist));
 
             // Split each member's raw slices into contacting islands vs untouched non_contact_slices.
             std::vector<ExPolygons> member_contact(K);
@@ -614,24 +783,13 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                 }
             }
 
-            // Build closed cluster silhouette U_C in world coordinates.
-            ExPolygons all_cluster;
-            for (size_t m = 0; m < K; ++m)
-                expolygons_append(all_cluster, member_contact[m]);
-            if (all_cluster.empty())
-                continue;
-            ExPolygons ab_union = union_ex(all_cluster);
-            const coord_t d_half    = std::max<coord_t>(contact_distance / 2 + coord_t(scale_(0.02)), coord_t(scale_(0.02)));
-            const coord_t win_r     = std::max<coord_t>(contact_distance, coord_t(scale_(0.50)));
-            ExPolygons    local_win = offset_ex(cluster_contacts, float(win_r));
-            ExPolygons    closed_loc = closing_ex(intersection_ex(ab_union, local_win), float(d_half));
-            closed_loc              = intersection_ex(closed_loc, offset_ex(cluster_contacts, float(scale_(0.45))));
-            ExPolygons    u_closed  = closed_loc.empty() ? std::move(ab_union) : union_ex(ab_union, closed_loc);
+            // Build closed cluster silhouette U_C in world coordinates with pinch-guarded bridging.
+            ExPolygons u_closed = build_safe_closed_union(member_contact, cluster_contacts, cluster_eff_dist);
             if (u_closed.empty())
                 continue;
 
             // Exact mutually disjoint base partition {D_m^(0)} summing to U_C.
-            std::vector<ExPolygons> base_domains    = compute_disjoint_base_partition(member_contact, u_closed, contact_distance);
+            std::vector<ExPolygons> base_domains    = compute_disjoint_base_partition(member_contact, u_closed, cluster_eff_dist);
 
             // V3.3: On exposed top or bottom exterior layers ONLY, each region prints its full closed
             // outer wall along the exact gap-free CAD seam (`base_domains[m]`), giving clean visual seams
@@ -854,8 +1012,17 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
 
                 if (settings.weld_boost) {
                     ExPolygons weld_loc;
-                    if (! base_seam.empty())
-                        expolygons_append(weld_loc, offset_ex(base_seam, float(scale_(0.85))));
+                    if (! base_seam.empty()) {
+                        coord_t max_w0 = coord_t(scale_(MIN_FEATURE_MM));
+                        for (coord_t w : member_w0)
+                            max_w0 = std::max(max_w0, w);
+                        const ExPolygons interior_mask = offset_ex(u_closed, -float(max_w0 + coord_t(scale_(0.04))));
+                        if (! interior_mask.empty()) {
+                            ExPolygons base_weld = intersection_ex(offset_ex(base_seam, float(scale_(0.85))), interior_mask);
+                            if (! base_weld.empty())
+                                expolygons_append(weld_loc, std::move(base_weld));
+                        }
+                    }
                     if (! shifted_seam.empty())
                         expolygons_append(weld_loc, offset_ex(shifted_seam, float(scale_(1.00))));
                     if (! claimed_transfers.empty())
@@ -890,9 +1057,11 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
         }
     }
 
+    const auto t_end = std::chrono::steady_clock::now();
     BOOST_LOG_TRIVIAL(info) << "Layer interlocking V3: " << cluster_total << " silhouette clusters, "
                             << shift_count << " shifted nodes across " << layer_count << " layers, "
-                            << pair_count << " region pairs, " << total_columns << " 3D columns.";
+                            << pair_count << " region pairs, " << total_columns << " 3D columns; Stage 2+overlay in "
+                            << std::chrono::duration<double>(t_end - t_stage1).count() << "s.";
     return true;
 }
 

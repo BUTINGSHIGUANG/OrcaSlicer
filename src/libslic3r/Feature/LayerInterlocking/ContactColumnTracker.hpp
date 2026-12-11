@@ -31,6 +31,7 @@ struct ColumnLayerNode
     double           depth_b_mm { 0. };
     double           total_thickness_mm { 0. };
     double           seam_span_mm { 0. };
+    double           local_gap_mm { 0. };
     InterlockingTier tier { InterlockingTier::None };
     bool             thin_is_a { false };
     double           ramp_factor { 1.0 };
@@ -42,6 +43,7 @@ struct ContactColumn
     size_t                       id { 0 };
     size_t                       z_start { 0 };
     size_t                       z_end { 0 };
+    double                       median_gap_mm { 0. };
     std::vector<ColumnLayerNode> nodes;
 };
 
