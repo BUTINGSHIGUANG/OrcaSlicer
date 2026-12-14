@@ -66,6 +66,7 @@ struct MsgDialog : DPIDialog
 	bool get_checkbox_state();
 	virtual void on_dpi_changed(const wxRect& suggested_rect);
 	void SetButtonLabel(wxWindowID btn_id, const wxString& label, bool set_focus = false);
+	Button* AddExtraButton(wxWindowID btn_id, const wxString& label, bool set_focus = false);
 
 protected:
 	enum {

@@ -2440,7 +2440,7 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
                 names += conflict_pairs[k];
             }
             const std::string msg = Slic3r::format(
-                _u8L("Contact face interlocking skipped pairs with different sparse infill patterns (%1%). Unlike rigid beam interlocking, contact face interlocking aligns co-linear sparse infill across same-material seams, so participating same-material parts must share the same sparse infill pattern or opt out."),
+                _u8L("Contact face interlocking: participating same-material parts use different sparse infill patterns (%1%). Unlike rigid beam interlocking, matching sparse infill patterns are recommended for co-linear seam alignment, though slicing will proceed."),
                 names);
             if (! warning->string.empty())
                 warning->string += "\n";

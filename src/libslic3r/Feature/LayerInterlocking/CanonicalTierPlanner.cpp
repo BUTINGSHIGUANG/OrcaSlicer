@@ -73,17 +73,18 @@ CandidateShiftTransfer plan_column_shift(const ExPolygons          &slices_a,
     const ExPolygons &recv  = a_owns ? slices_b : slices_a;
 
     // Depth-guarded shift distance:
-    // - Ultra-thin receiver (< 1.6 mm): Z-Cap layer (0 reverse cut so thin strap/ring isn't severed).
-    // - Tight receiver (1.6 .. 2.4 mm): shallow interlock well inside receiver thickness.
+    // - Ultra-thin receiver (< 1.15 mm): no inner-wall backing; keep CAD seam on this phase.
+    // - Tight receiver (1.15 .. 2.4 mm): shallow interlock well inside receiver thickness
+    //   (Wall 0 remains 100% locked to base_domains so thin straps/trims are never severed).
     // - Moderate receiver (2.4 .. 4.0 mm): preserve >= 1.0 mm opposite-wall backing so Wall 1 isn't grazed.
     // - Wide receiver (>= 4.0 mm): full configured extension * 3-layer boundary ramp.
     const double ext_mm        = std::max(0.4, unscale<double>(settings.extension));
     const double recv_depth_mm = a_owns ? node.depth_b_mm : node.depth_a_mm;
     double       d_lap_mm      = 0.;
-    if (recv_depth_mm < 1.6) {
+    if (recv_depth_mm < 1.15) {
         return out;
     } else if (recv_depth_mm < 2.4) {
-        d_lap_mm = std::min(ext_mm, std::max(1.4, 0.72 * recv_depth_mm)) * node.ramp_factor;
+        d_lap_mm = std::min(ext_mm, std::max(0.85, 0.72 * recv_depth_mm)) * node.ramp_factor;
     } else if (recv_depth_mm < 4.0) {
         d_lap_mm = std::min(ext_mm, std::max(1.5, recv_depth_mm - 1.0)) * node.ramp_factor;
     } else {

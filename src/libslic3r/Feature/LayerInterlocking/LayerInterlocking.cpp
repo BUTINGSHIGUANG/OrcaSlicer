@@ -399,10 +399,10 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             const InfillPattern pat_a = body_a.object->printing_region(body_a.region_index).config().sparse_infill_pattern.value;
             const InfillPattern pat_b = body_b.object->printing_region(body_b.region_index).config().sparse_infill_pattern.value;
             if (pat_a != pat_b) {
-                BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: skipping pair with different sparse_infill_pattern ("
+                BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: proceeding with different sparse_infill_pattern ("
                                            << body_a.object->model_object()->name << " vs "
-                                           << body_b.object->model_object()->name << ").";
-                continue;
+                                           << body_b.object->model_object()->name
+                                           << "); co-linear sparse infill alignment may be reduced.";
             }
 
             std::vector<std::pair<size_t, size_t>> matched;
@@ -660,22 +660,26 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
                             const ExPolygons u_prev_loc = (m_idx > 0) ? local_pair_union(m_idx - 1, zwin_bb, zwin_ex) : ExPolygons{};
                             const ExPolygons u_next_loc = (m_idx + 1 < n_matched) ? local_pair_union(m_idx + 1, zwin_bb, zwin_ex) : ExPolygons{};
                             if (! u_cur_loc.empty() && ! u_prev_loc.empty() && ! u_next_loc.empty()) {
-                                const ExPolygons u_both     = intersection_ex(u_prev_loc, u_next_loc);
-                                const ExPolygons slope_band = u_both.empty() ? ExPolygons{} :
-                                    opening_ex(diff_ex(u_cur_loc, u_both), float(scale_(0.04)));
-                                if (! slope_band.empty()) {
-                                    const coord_t outer_w       = std::max(meta_a.outer_line_width, meta_b.outer_line_width);
-                                    const coord_t inner_w       = std::max(meta_a.inner_line_width, meta_b.inner_line_width);
-                                    const coord_t r_slope_guard = outer_w + coord_t(scale_(0.22));
-                                    ExPolygons    guard         = offset_ex(slope_band, float(r_slope_guard));
-                                    if (has_one_wall_top) {
-                                        const ExPolygons top_step = opening_ex(diff_ex(u_cur_loc, u_next_loc), float(scale_(0.14)));
-                                        if (! top_step.empty()) {
-                                            expolygons_append(guard, offset_ex(top_step, float(outer_w + inner_w)));
-                                            guard = union_ex(guard);
-                                        }
+                                const coord_t outer_w = std::max(meta_a.outer_line_width, meta_b.outer_line_width);
+                                const coord_t inner_w = std::max(meta_a.inner_line_width, meta_b.inner_line_width);
+                                // Wall 0 (locked to base_domains) already covers [0, outer_w] from ∂u_cur.
+                                // Only guard shallow slopes (< ~30° from horizontal) where the exposed shelf
+                                // penetrates deeper than Wall 0 and would expose Wall 1 or Top surface to air.
+                                const ExPolygons u_inner_cur = offset_ex(u_cur_loc, -float(0.85 * double(outer_w)));
+                                if (! u_inner_cur.empty()) {
+                                    const ExPolygons top_inner_exp = opening_ex(diff_ex(u_inner_cur, u_next_loc), float(scale_(0.04)));
+                                    const ExPolygons bot_inner_exp = opening_ex(diff_ex(u_inner_cur, u_prev_loc), float(scale_(0.04)));
+                                    ExPolygons guard;
+                                    if (! bot_inner_exp.empty())
+                                        expolygons_append(guard, offset_ex(bot_inner_exp, float(0.5 * double(inner_w) + scale_(0.12))));
+                                    if (! top_inner_exp.empty()) {
+                                        const float r_top = has_one_wall_top ?
+                                            float(double(inner_w) + scale_(0.18)) :
+                                            float(0.5 * double(inner_w) + scale_(0.12));
+                                        expolygons_append(guard, offset_ex(top_inner_exp, r_top));
                                     }
-                                    slope_guard_cache[m_idx] = std::move(guard);
+                                    if (! guard.empty())
+                                        slope_guard_cache[m_idx] = union_ex(guard);
                                 }
                             }
                         }

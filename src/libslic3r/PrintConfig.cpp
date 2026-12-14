@@ -3942,7 +3942,7 @@ void PrintConfigDef::init_fff_params()
     // Snapmaker: contact-face layer interlocking between objects on the same plate.
     def           = this->add("layer_interlocking_enable", coBool);
     def->label    = L("Contact face interlocking");
-    def->tooltip  = L("Interlock adjacent parts of compatible material families (e.g. multi-color TPU) layer by layer via alternating inner-wall tongues and aligned co-linear sparse infill — distinct from rigid beam interlocking for dissimilar materials. Participating parts of the same material family must use the same sparse infill pattern. Sequential printing and beam-interlocking objects are skipped.");
+    def->tooltip  = L("Interlock adjacent parts of compatible material families (e.g. multi-color TPU) layer by layer via alternating inner-wall tongues and aligned co-linear sparse infill — distinct from rigid beam interlocking for dissimilar materials. Using the same sparse infill pattern across participating same-material parts is recommended for co-linear alignment. Sequential printing and beam-interlocking objects are skipped.");
     def->category = L("Strength");
     def->set_default_value(new ConfigOptionBool(false));
 

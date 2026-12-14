@@ -137,6 +137,14 @@ void MsgDialog::SetButtonLabel(wxWindowID btn_id, const wxString& label, bool se
     }
 }
 
+Button* MsgDialog::AddExtraButton(wxWindowID btn_id, const wxString& label, bool set_focus/* = false*/)
+{
+    Button* btn = add_button(btn_id, set_focus, label);
+    btn_sizer->Layout();
+    finalize();
+    return btn;
+}
+
 Button* MsgDialog::add_button(wxWindowID btn_id, bool set_focus /*= false*/, const wxString& label/* = wxString()*/)
 {
     Button* btn = new Button(this, label, "", 0, 0, btn_id);
@@ -162,9 +170,7 @@ Button* MsgDialog::add_button(wxWindowID btn_id, bool set_focus /*= false*/, con
 
     if (btn_id == wxID_OK || btn_id == wxID_YES) {
         btn->SetStyle(ButtonStyle::Confirm, ButtonType::Choice);
-    }
-
-    if (btn_id == wxID_CANCEL || btn_id == wxID_NO) {
+    } else {
         btn->SetStyle(ButtonStyle::Regular, ButtonType::Choice);
     }
 

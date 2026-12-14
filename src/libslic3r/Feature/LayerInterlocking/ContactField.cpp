@@ -82,7 +82,7 @@ double probe_local_thickness_mm(const ExPolygons &local_body, const ExPolygon &z
         else
             hi = mid;
     }
-    return 2.0 * lo;
+    return lo + hi;
 }
 
 double probe_zone_gap_mm(const ExPolygons &local_a,

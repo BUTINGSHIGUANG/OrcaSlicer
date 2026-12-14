@@ -2808,11 +2808,12 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
             if (conflicts.size() > show_n)
                 list_str += wxString::Format(_L("  ...and %zu more.\n"), conflicts.size() - show_n);
 
-            const wxString msg_text = _L("Contact face interlocking relies on co-linear sparse infill alignment across same-material seams (unlike rigid beam interlocking), so participating same-material parts must share the same sparse infill pattern.\n\nConflicting parts:\n") + list_str;
-            MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES | wxNO | wxCANCEL);
+            const wxString msg_text = _L("Contact face interlocking relies on co-linear sparse infill alignment across same-material seams (unlike rigid beam interlocking), so participating same-material parts are recommended to share the same sparse infill pattern. You can sync them, opt out conflicting parts, or ignore and continue.\n\nConflicting parts:\n") + list_str;
+            MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES | wxNO);
             dialog.SetButtonLabel(wxID_YES, _L("Sync to Global"));
             dialog.SetButtonLabel(wxID_NO, _L("Opt Out Conflicting"));
-            dialog.SetButtonLabel(wxID_CANCEL, _L("Cancel"));
+            dialog.AddExtraButton(wxID_IGNORE, _L("Ignore"));
+            dialog.AddExtraButton(wxID_CANCEL, _L("Cancel"));
             const int answer = dialog.ShowModal();
             if (answer == wxID_YES) {
                 wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern for Contact Face Interlocking"));
@@ -2845,6 +2846,8 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
                     }
                 }
                 refresh_interlocking_model_ui(touched);
+            } else if (answer == wxID_IGNORE) {
+                // Keep layer_interlocking_enable = true and allow mismatched patterns.
             } else {
                 m_config->set_key_value("layer_interlocking_enable", new ConfigOptionBool(false));
                 reload_config();
@@ -4160,15 +4163,16 @@ void TabPrintModel::on_value_change(const std::string& opt_key, const boost::any
                 const bool can_opt_out = (dynamic_cast<const TabPrintLayer *>(this) == nullptr);
                 const wxString msg_text = GUI::format_wxstr(
                     can_opt_out ?
-                        _L("Contact face interlocking is active: participating same-material parts must use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts, or opt this selection out of contact face interlocking?") :
-                        _L("Contact face interlocking is active: participating same-material parts must use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts?"),
+                        _L("Contact face interlocking is active: participating same-material parts are recommended to use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts, opt this selection out of contact face interlocking, or ignore and keep this change?") :
+                        _L("Contact face interlocking is active: participating same-material parts are recommended to use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts, or ignore and keep this change?"),
                     infill_pattern_display_name(*m_config, new_pat));
-                const long dlg_style = wxICON_WARNING | (can_opt_out ? (wxYES | wxNO | wxCANCEL) : (wxYES | wxCANCEL));
+                const long dlg_style = wxICON_WARNING | (can_opt_out ? (wxYES | wxNO) : wxYES);
                 MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), dlg_style);
                 dialog.SetButtonLabel(wxID_YES, _L("Apply to All"));
                 if (can_opt_out)
                     dialog.SetButtonLabel(wxID_NO, _L("Opt Out Part"));
-                dialog.SetButtonLabel(wxID_CANCEL, _L("Cancel"));
+                dialog.AddExtraButton(wxID_IGNORE, _L("Ignore"));
+                dialog.AddExtraButton(wxID_CANCEL, _L("Cancel"));
                 const int answer = dialog.ShowModal();
                 if (answer == wxID_YES) {
                     wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern Across Interlocking Parts"));
@@ -4205,6 +4209,8 @@ void TabPrintModel::on_value_change(const std::string& opt_key, const boost::any
                         cfg_kv.second->set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
                     m_config->set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
                     m_all_keys = concat(m_all_keys, { "layer_interlocking_participate" });
+                } else if (answer == wxID_IGNORE) {
+                    // Proceed and persist the new sparse_infill_pattern while staying participating.
                 } else {
                     update_model_config();
                     return;
@@ -4230,12 +4236,14 @@ void TabPrintModel::on_value_change(const std::string& opt_key, const boost::any
                 if (!mismatched_self.empty()) {
                     InterlockDialogGuard guard;
                     const wxString msg_text = GUI::format_wxstr(
-                        _L("This selection uses a different sparse infill pattern than global (%1%). Contact face interlocking requires participating same-material parts to share the same sparse infill pattern for co-linear alignment.\n\nReset its sparse infill pattern to global and participate?"),
+                        _L("This selection uses a different sparse infill pattern than global (%1%). Contact face interlocking recommends participating same-material parts to share the same sparse infill pattern for co-linear alignment.\n\nReset its sparse infill pattern to global and participate, or ignore and participate anyway?"),
                         infill_pattern_display_name(*m_config, global_pat));
-                    MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES | wxNO);
+                    MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES);
                     dialog.SetButtonLabel(wxID_YES, _L("Sync & Participate"));
-                    dialog.SetButtonLabel(wxID_NO, _L("Cancel"));
-                    if (dialog.ShowModal() == wxID_YES) {
+                    dialog.AddExtraButton(wxID_IGNORE, _L("Ignore"));
+                    dialog.AddExtraButton(wxID_CANCEL, _L("Cancel"));
+                    const int answer = dialog.ShowModal();
+                    if (answer == wxID_YES) {
                         wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern to Participate in Interlocking"));
                         for (const InterlockPartEntry *e : mismatched_self) {
                             if (e->obj->config.has("sparse_infill_pattern"))
@@ -4244,6 +4252,8 @@ void TabPrintModel::on_value_change(const std::string& opt_key, const boost::any
                                 e->cfg->erase("sparse_infill_pattern");
                         }
                         m_all_keys.erase(std::remove(m_all_keys.begin(), m_all_keys.end(), std::string("sparse_infill_pattern")), m_all_keys.end());
+                    } else if (answer == wxID_IGNORE) {
+                        // Proceed and keep existing sparse_infill_pattern override while participating.
                     } else {
                         update_model_config();
                         return;

@@ -498,26 +498,27 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
                     _(fill_pattern_def->enum_labels[it_pattern - fill_pattern_def->enum_values.begin()]));
                 if (interlocking_locked) {
                     msg_text += "\n" + _L("Contact face interlocking is enabled: unlike rigid beam interlocking, "
-                        "participating parts must keep the same sparse infill pattern for co-linear alignment.\n\n"
-                        "Switch this part to Rectilinear and opt out of contact face interlocking, or reset infill density?");
+                        "participating parts are recommended to share the same sparse infill pattern for co-linear alignment.\n\n"
+                        "Switch this part to Rectilinear and opt out of contact face interlocking, ignore and switch while staying participating, or reset infill density?");
                 } else if (is_global_config) {
                     msg_text += "\n" + _L("Switch to rectilinear pattern?\n"
                         "Yes - switch to rectilinear pattern automatically\n"
                         "No  - reset density to default non 100% value automatically") + "\n";
                 }
-                const long dlg_style = wxICON_WARNING | ((is_global_config || interlocking_locked) ? (wxYES | wxNO) : wxOK);
+                const long dlg_style = wxICON_WARNING | (interlocking_locked ? wxYES : (is_global_config ? (wxYES | wxNO) : wxOK));
                 MessageDialog dialog(m_msg_dlg_parent, msg_text, "", dlg_style);
                 if (interlocking_locked) {
                     dialog.SetButtonLabel(wxID_YES, _L("Opt Out & Switch"));
-                    dialog.SetButtonLabel(wxID_NO, _L("Reset Density"));
+                    dialog.AddExtraButton(wxID_IGNORE, _L("Ignore"));
+                    dialog.AddExtraButton(wxID_NO, _L("Reset Density"));
                 }
                 DynamicPrintConfig new_conf = *config;
                 is_msg_dlg_already_exist = true;
                 auto answer = dialog.ShowModal();
-                if ((is_object_config && !interlocking_locked) || answer == wxID_YES) {
+                if ((is_object_config && !interlocking_locked) || answer == wxID_YES || (interlocking_locked && answer == wxID_IGNORE)) {
                     new_conf.set_key_value("sparse_infill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
                     sparse_infill_density = 100;
-                    if (interlocking_locked && config->has("layer_interlocking_participate"))
+                    if (interlocking_locked && answer == wxID_YES && config->has("layer_interlocking_participate"))
                         new_conf.set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
                 }
                 else
