@@ -479,23 +479,40 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
             auto it_pattern = std::find(fill_pattern_def->enum_values.begin(), fill_pattern_def->enum_values.end(), sparse_infill_pattern);
             assert(it_pattern != fill_pattern_def->enum_values.end());
             if (it_pattern != fill_pattern_def->enum_values.end()) {
+                const DynamicPrintConfig &global_print_cfg = GUI::wxGetApp().preset_bundle->prints.get_edited_preset().config;
+                const bool interlocking_locked = is_object_config &&
+                    global_print_cfg.has("layer_interlocking_enable") && global_print_cfg.opt_bool("layer_interlocking_enable") &&
+                    !(config->has("interlocking_beam") && config->opt_bool("interlocking_beam")) &&
+                    (!config->has("layer_interlocking_participate") || config->opt_bool("layer_interlocking_participate"));
+
                 wxString msg_text = GUI::format_wxstr(_L("%1% infill pattern doesn't support 100%% density."),
                     _(fill_pattern_def->enum_labels[it_pattern - fill_pattern_def->enum_values.begin()]));
-                if (is_global_config)
+                if (interlocking_locked) {
+                    msg_text += "\n" + _L("Contact face interlocking is enabled: unlike rigid beam interlocking, "
+                        "participating parts must keep the same sparse infill pattern for co-linear alignment.\n\n"
+                        "Switch this part to Rectilinear and opt out of contact face interlocking, or reset infill density?");
+                } else if (is_global_config) {
                     msg_text += "\n" + _L("Switch to rectilinear pattern?\n"
                         "Yes - switch to rectilinear pattern automatically\n"
                         "No  - reset density to default non 100% value automatically") + "\n";
-                MessageDialog dialog(m_msg_dlg_parent, msg_text, "",
-                    wxICON_WARNING | (is_global_config ? wxYES | wxNO : wxOK));
+                }
+                const long dlg_style = wxICON_WARNING | ((is_global_config || interlocking_locked) ? (wxYES | wxNO) : wxOK);
+                MessageDialog dialog(m_msg_dlg_parent, msg_text, "", dlg_style);
+                if (interlocking_locked) {
+                    dialog.SetButtonLabel(wxID_YES, _L("Opt Out & Switch"));
+                    dialog.SetButtonLabel(wxID_NO, _L("Reset Density"));
+                }
                 DynamicPrintConfig new_conf = *config;
                 is_msg_dlg_already_exist = true;
                 auto answer = dialog.ShowModal();
-                if (is_object_config || answer == wxID_YES) {
+                if ((is_object_config && !interlocking_locked) || answer == wxID_YES) {
                     new_conf.set_key_value("sparse_infill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
                     sparse_infill_density = 100;
+                    if (interlocking_locked && config->has("layer_interlocking_participate"))
+                        new_conf.set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
                 }
                 else
-                    sparse_infill_density = wxGetApp().preset_bundle->prints.get_selected_preset().config.option<ConfigOptionPercent>("sparse_infill_density")->value;
+                    sparse_infill_density = global_print_cfg.option<ConfigOptionPercent>("sparse_infill_density")->value;
                 new_conf.set_key_value("sparse_infill_density", new ConfigOptionPercent(sparse_infill_density));
                 apply(config, &new_conf);
                 if (cb_value_change)
@@ -967,8 +984,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     const bool use_weld_boost = use_layer_interlocking && config->has("layer_interlocking_weld_boost") && config->opt_bool("layer_interlocking_weld_boost");
     toggle_line("layer_interlocking_weld_speed_pct", use_weld_boost);
     toggle_line("layer_interlocking_weld_flow_pct", use_weld_boost);
-    // The per-object switch stays visible and editable even while the master switch is off, so an
-    // object can be opted out before the feature is enabled; the flag has no effect until then.
+    // Disable contact-face participation when beam interlocking is active on an object, so users
+    // see clearly that beam interlocking (rigid multi-material beams) takes precedence.
+    if (!is_global_config && config->has("layer_interlocking_participate")) {
+        const bool object_uses_beam = config->has("interlocking_beam") && config->opt_bool("interlocking_beam");
+        toggle_field("layer_interlocking_participate", !object_uses_beam);
+    }
 
     bool lattice_options = config->opt_enum<InfillPattern>("sparse_infill_pattern") == InfillPattern::ipLateralLattice;
     for (auto el : { "lateral_lattice_angle_1", "lateral_lattice_angle_2"})

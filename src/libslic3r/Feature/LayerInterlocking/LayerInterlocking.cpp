@@ -38,13 +38,11 @@ constexpr double MIN_FEATURE_MM      = 0.40;
 
 struct Body
 {
-    PrintObject *object { nullptr };
-    int          region_index { -1 };
-    Point        shift;
-    BoundingBox  bbox;
-    std::string  material_family;
-    bool         is_elastomer { false };
-    bool         is_support_material { false };
+    PrintObject           *object { nullptr };
+    int                    region_index { -1 };
+    Point                  shift;
+    BoundingBox            bbox;
+    MaterialClassification material;
 };
 
 bool bbox_overlaps(const BoundingBox &a, const BoundingBox &b)
@@ -69,42 +67,15 @@ void classify_body_material(const Print &print, Body &body)
     const size_t ext_idx = size_t(ext_1based - 1);
     const PrintConfig &pc = print.config();
 
-    if (ext_idx < pc.filament_is_support.size() && pc.filament_is_support.get_at(ext_idx))
-        body.is_support_material = true;
-    if (ext_idx < pc.filament_soluble.size() && pc.filament_soluble.get_at(ext_idx))
-        body.is_support_material = true;
-
-    std::string ftype;
-    if (ext_idx < pc.filament_type.size())
-        ftype = to_upper_ascii(pc.filament_type.get_at(ext_idx));
-
-    if (ftype.find("SUPPORT") != std::string::npos ||
-        ftype.find("PVA") != std::string::npos ||
-        ftype.find("BVOH") != std::string::npos ||
-        ftype.find("HIPS") != std::string::npos) {
-        body.is_support_material = true;
-        body.material_family     = "SUPPORT";
-        return;
-    }
-    if (ftype.find("TPU") != std::string::npos ||
-        ftype.find("TPE") != std::string::npos ||
-        ftype.find("FLEX") != std::string::npos) {
-        body.is_elastomer    = true;
-        body.material_family = "ELASTOMER";
-        return;
-    }
-    body.material_family = ftype.empty() ? "UNKNOWN" : ftype;
+    const bool is_sup = (ext_idx < pc.filament_is_support.size() && pc.filament_is_support.get_at(ext_idx));
+    const bool is_sol = (ext_idx < pc.filament_soluble.size() && pc.filament_soluble.get_at(ext_idx));
+    const std::string ftype = (ext_idx < pc.filament_type.size()) ? pc.filament_type.get_at(ext_idx) : std::string();
+    body.material = classify_filament_material(ftype, is_sup, is_sol);
 }
 
 bool materials_compatible(const Body &a, const Body &b)
 {
-    if (a.is_support_material || b.is_support_material)
-        return false;
-    if (a.material_family == "UNKNOWN" || b.material_family == "UNKNOWN")
-        return true;
-    if (a.is_elastomer != b.is_elastomer)
-        return false;
-    return a.material_family == b.material_family;
+    return material_families_compatible(a.material, b.material);
 }
 
 size_t body_layer_count(const Body &body) { return body.object->layer_count(); }
@@ -278,6 +249,45 @@ size_t ensure_node(WorldSliceContext &ctx, const BodyLayerKey &key)
 
 } // namespace
 
+MaterialClassification classify_filament_material(const std::string &filament_type,
+                                                  bool               is_support,
+                                                  bool               is_soluble)
+{
+    MaterialClassification mc;
+    mc.is_support_material = is_support || is_soluble;
+    const std::string ftype = to_upper_ascii(filament_type);
+
+    if (ftype.find("SUPPORT") != std::string::npos ||
+        ftype.find("PVA") != std::string::npos ||
+        ftype.find("BVOH") != std::string::npos ||
+        ftype.find("HIPS") != std::string::npos) {
+        mc.is_support_material = true;
+        mc.family              = "SUPPORT";
+        return mc;
+    }
+    if (ftype.find("TPU") != std::string::npos ||
+        ftype.find("TPE") != std::string::npos ||
+        ftype.find("FLEX") != std::string::npos) {
+        mc.is_elastomer = true;
+        mc.family       = "ELASTOMER";
+        return mc;
+    }
+    mc.family = ftype.empty() ? "UNKNOWN" : ftype;
+    return mc;
+}
+
+bool material_families_compatible(const MaterialClassification &a,
+                                  const MaterialClassification &b)
+{
+    if (a.is_support_material || b.is_support_material)
+        return false;
+    if (a.family == "UNKNOWN" || b.family == "UNKNOWN")
+        return true;
+    if (a.is_elastomer != b.is_elastomer)
+        return false;
+    return a.family == b.family;
+}
+
 bool apply(Print &print, const std::function<void()> &throw_if_canceled)
 {
     const PrintConfig &config = print.config();
@@ -336,7 +346,7 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             body.shift        = shift;
             body.bbox         = bbox;
             classify_body_material(print, body);
-            if (body.is_support_material) {
+            if (body.material.is_support_material) {
                 BOOST_LOG_TRIVIAL(info) << "Layer interlocking: skipping support-material region "
                                         << region_index << " of " << object->model_object()->name;
                 continue;
@@ -385,6 +395,15 @@ bool apply(Print &print, const std::function<void()> &throw_if_canceled)
             const bool same_object = (body_a.object == body_b.object);
             if (! same_object && ! bbox_overlaps(body_a.bbox, body_b.bbox))
                 continue;
+
+            const InfillPattern pat_a = body_a.object->printing_region(body_a.region_index).config().sparse_infill_pattern.value;
+            const InfillPattern pat_b = body_b.object->printing_region(body_b.region_index).config().sparse_infill_pattern.value;
+            if (pat_a != pat_b) {
+                BOOST_LOG_TRIVIAL(warning) << "Layer interlocking: skipping pair with different sparse_infill_pattern ("
+                                           << body_a.object->model_object()->name << " vs "
+                                           << body_b.object->model_object()->name << ").";
+                continue;
+            }
 
             std::vector<std::pair<size_t, size_t>> matched;
             if (same_object) {

@@ -2183,6 +2183,76 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
         warning->string = L("Filament shrinkage will not be used because filament shrinkage for the used filaments differs significantly.");
         warning->opt_key = "";
     }
+    if (warning != nullptr && m_config.layer_interlocking_enable.value &&
+        m_config.print_sequence.value != PrintSequence::ByObject && !m_config.spiral_mode.value) {
+        struct InterlockRegionEntry
+        {
+            const PrintObject                     *obj;
+            BoundingBox                            bbox;
+            LayerInterlocking::MaterialClassification mat;
+            InfillPattern                          pattern;
+        };
+        std::vector<InterlockRegionEntry> entries;
+        const coord_t pad = coord_t(scale_(std::max(0.0, m_config.layer_interlocking_distance.value)));
+        for (const PrintObject *obj : m_objects) {
+            if (obj->config().interlocking_beam.value || obj->instances().size() != 1)
+                continue;
+            BoundingBox bb = obj->bounding_box();
+            bb.translate(obj->instances().front().shift_without_plate_offset());
+            bb.offset(coordf_t(pad));
+            const size_t rc_count = obj->num_printing_regions();
+            for (size_t ri = 0; ri < rc_count; ++ri) {
+                const PrintRegionConfig &rc = obj->printing_region(ri).config();
+                if (! rc.layer_interlocking_participate.value)
+                    continue;
+                const size_t ext_idx = size_t(std::max(1, rc.wall_filament.value) - 1);
+                const bool   is_sup  = (ext_idx < m_config.filament_is_support.size() && m_config.filament_is_support.get_at(ext_idx));
+                const bool   is_sol  = (ext_idx < m_config.filament_soluble.size() && m_config.filament_soluble.get_at(ext_idx));
+                const std::string ftype = (ext_idx < m_config.filament_type.size()) ? m_config.filament_type.get_at(ext_idx) : std::string();
+                const LayerInterlocking::MaterialClassification mc = LayerInterlocking::classify_filament_material(ftype, is_sup, is_sol);
+                if (mc.is_support_material)
+                    continue;
+                entries.push_back(InterlockRegionEntry { obj, bb, mc, rc.sparse_infill_pattern.value });
+            }
+        }
+        std::vector<std::string> conflict_pairs;
+        const PrintObject       *first_conflict_obj = nullptr;
+        for (size_t i = 0; i + 1 < entries.size() && conflict_pairs.size() < 3; ++i) {
+            for (size_t j = i + 1; j < entries.size() && conflict_pairs.size() < 3; ++j) {
+                if (! LayerInterlocking::material_families_compatible(entries[i].mat, entries[j].mat))
+                    continue;
+                if (entries[i].pattern == entries[j].pattern)
+                    continue;
+                if (entries[i].obj != entries[j].obj && ! entries[i].bbox.overlap(entries[j].bbox))
+                    continue;
+                if (first_conflict_obj == nullptr)
+                    first_conflict_obj = entries[i].obj;
+                const std::string &na = entries[i].obj->model_object()->name;
+                const std::string &nb = entries[j].obj->model_object()->name;
+                const std::string label = (entries[i].obj == entries[j].obj) ? na : (na + " / " + nb);
+                if (std::find(conflict_pairs.begin(), conflict_pairs.end(), label) == conflict_pairs.end())
+                    conflict_pairs.push_back(label);
+            }
+        }
+        if (! conflict_pairs.empty()) {
+            std::string names;
+            for (size_t k = 0; k < conflict_pairs.size(); ++k) {
+                if (k > 0)
+                    names += ", ";
+                names += conflict_pairs[k];
+            }
+            const std::string msg = Slic3r::format(
+                _u8L("Contact face interlocking skipped pairs with different sparse infill patterns (%1%). Unlike rigid beam interlocking, contact face interlocking aligns co-linear sparse infill across same-material seams, so participating same-material parts must share the same sparse infill pattern or opt out."),
+                names);
+            if (! warning->string.empty())
+                warning->string += "\n";
+            warning->string += msg;
+            if (warning->opt_key.empty())
+                warning->opt_key = "sparse_infill_pattern";
+            if (warning->object == nullptr && first_conflict_obj != nullptr)
+                warning->object = first_conflict_obj->model_object();
+        }
+    }
     return {};
 }
 

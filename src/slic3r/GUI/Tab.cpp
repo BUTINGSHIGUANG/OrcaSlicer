@@ -7,6 +7,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Feature/LayerInterlocking/LayerInterlocking.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "WipeTowerDialog.hpp"
 
@@ -66,6 +67,162 @@ namespace Slic3r {
 namespace GUI {
 
 #define DISABLE_UNDO_SYS
+
+namespace {
+
+bool s_interlocking_dialog_active = false;
+
+struct InterlockDialogGuard
+{
+    bool prev { false };
+    InterlockDialogGuard() : prev(s_interlocking_dialog_active) { s_interlocking_dialog_active = true; }
+    ~InterlockDialogGuard() { s_interlocking_dialog_active = prev; }
+};
+
+LayerInterlocking::MaterialClassification classify_extruder_material_gui(int extruder_1based, const DynamicPrintConfig &global_cfg)
+{
+    const int ext = (extruder_1based > 0) ? extruder_1based :
+        (global_cfg.has("wall_filament") ? std::max(1, global_cfg.opt_int("wall_filament")) : 1);
+    const int idx = ext - 1;
+    std::string ftype;
+    bool        is_sup = false;
+    bool        is_sol = false;
+    if (wxGetApp().preset_bundle != nullptr) {
+        const auto &filament_presets = wxGetApp().preset_bundle->filament_presets;
+        if (idx >= 0 && idx < int(filament_presets.size())) {
+            if (const Preset *preset_ptr = wxGetApp().preset_bundle->filaments.find_preset(filament_presets[size_t(idx)])) {
+                if (const auto *ft = preset_ptr->config.option<ConfigOptionStrings>("filament_type"); ft != nullptr && !ft->values.empty())
+                    ftype = ft->values.front();
+                if (const auto *fs = preset_ptr->config.option<ConfigOptionBools>("filament_is_support"); fs != nullptr && !fs->values.empty())
+                    is_sup = (fs->values.front() != 0);
+                if (const auto *fso = preset_ptr->config.option<ConfigOptionBools>("filament_soluble"); fso != nullptr && !fso->values.empty())
+                    is_sol = (fso->values.front() != 0);
+            }
+        }
+    }
+    return LayerInterlocking::classify_filament_material(ftype, is_sup, is_sol);
+}
+
+wxString infill_pattern_display_name(const DynamicPrintConfig &cfg, InfillPattern pat)
+{
+    const ConfigOptionDef *def = cfg.def() ? cfg.def()->get("sparse_infill_pattern") : nullptr;
+    ConfigOptionEnum<InfillPattern> opt(pat);
+    const std::string key = opt.serialize();
+    if (def != nullptr) {
+        auto it = std::find(def->enum_values.begin(), def->enum_values.end(), key);
+        if (it != def->enum_values.end()) {
+            const size_t idx = size_t(it - def->enum_values.begin());
+            if (idx < def->enum_labels.size())
+                return _(def->enum_labels[idx]);
+        }
+    }
+    return from_u8(key);
+}
+
+struct InterlockPartEntry
+{
+    ModelObject                             *obj { nullptr };
+    ModelVolume                             *vol { nullptr };
+    ModelConfig                             *cfg { nullptr };
+    std::string                              display_name;
+    LayerInterlocking::MaterialClassification mat;
+    InfillPattern                            pattern { ipGrid };
+    bool                                     has_pattern_override { false };
+    bool                                     participates { true };
+    bool                                     is_layer_range { false };
+};
+
+InfillPattern resolve_cfg_infill_pattern(const ModelConfig *primary, const ModelConfig *fallback_obj, const DynamicPrintConfig &global_cfg)
+{
+    if (primary != nullptr && primary->has("sparse_infill_pattern"))
+        return primary->get().opt_enum<InfillPattern>("sparse_infill_pattern");
+    if (fallback_obj != nullptr && fallback_obj->has("sparse_infill_pattern"))
+        return fallback_obj->get().opt_enum<InfillPattern>("sparse_infill_pattern");
+    return global_cfg.opt_enum<InfillPattern>("sparse_infill_pattern");
+}
+
+std::vector<InterlockPartEntry> collect_interlocking_entries(const Model &model, const DynamicPrintConfig &global_cfg)
+{
+    std::vector<InterlockPartEntry> out;
+    const bool global_beam = global_cfg.has("interlocking_beam") && global_cfg.opt_bool("interlocking_beam");
+    for (ModelObject *obj : model.objects) {
+        if (obj == nullptr || !obj->printable || obj->instances.size() != 1)
+            continue;
+        const bool obj_beam = obj->config.has("interlocking_beam") ? obj->config.get().opt_bool("interlocking_beam") : global_beam;
+        if (obj_beam)
+            continue;
+        const bool obj_part = !obj->config.has("layer_interlocking_participate") || obj->config.get().opt_bool("layer_interlocking_participate");
+
+        for (ModelVolume *vol : obj->volumes) {
+            if (vol == nullptr || (!vol->is_model_part() && !vol->is_modifier()))
+                continue;
+            const bool vol_part = obj_part && (!vol->config.has("layer_interlocking_participate") || vol->config.get().opt_bool("layer_interlocking_participate"));
+            const LayerInterlocking::MaterialClassification mc = classify_extruder_material_gui(vol->extruder_id(), global_cfg);
+            if (mc.is_support_material)
+                continue;
+            InterlockPartEntry e;
+            e.obj                  = obj;
+            e.vol                  = vol;
+            e.cfg                  = &vol->config;
+            e.display_name         = vol->is_the_only_one_part() ? obj->name : (obj->name + " / " + vol->name);
+            e.mat                  = mc;
+            e.pattern              = resolve_cfg_infill_pattern(&vol->config, &obj->config, global_cfg);
+            e.has_pattern_override = vol->config.has("sparse_infill_pattern") || obj->config.has("sparse_infill_pattern");
+            e.participates         = vol_part;
+            out.emplace_back(std::move(e));
+        }
+
+        const int obj_ext = obj->config.has("extruder") ? obj->config.opt_int("extruder") : 0;
+        for (auto &kv : obj->layer_config_ranges) {
+            ModelConfig &lcfg = kv.second;
+            const bool   lr_part = obj_part && (!lcfg.has("layer_interlocking_participate") || lcfg.get().opt_bool("layer_interlocking_participate"));
+            const int    ext = lcfg.has("extruder") ? lcfg.opt_int("extruder") : obj_ext;
+            const LayerInterlocking::MaterialClassification mc = classify_extruder_material_gui(ext, global_cfg);
+            if (mc.is_support_material)
+                continue;
+            InterlockPartEntry e;
+            e.obj                  = obj;
+            e.vol                  = nullptr;
+            e.cfg                  = &lcfg;
+            e.display_name         = Slic3r::format("%1% [%.2f-%.2f mm]", obj->name, kv.first.first, kv.first.second);
+            e.mat                  = mc;
+            e.pattern              = resolve_cfg_infill_pattern(&lcfg, &obj->config, global_cfg);
+            e.has_pattern_override = lcfg.has("sparse_infill_pattern") || obj->config.has("sparse_infill_pattern");
+            e.participates         = lr_part;
+            e.is_layer_range       = true;
+            out.emplace_back(std::move(e));
+        }
+    }
+    return out;
+}
+
+bool entry_is_governed_by(const InterlockPartEntry &e, const std::map<ObjectBase *, ModelConfig *> &selection)
+{
+    for (const auto &kv : selection) {
+        const ModelConfig *sel_cfg = kv.second;
+        if (sel_cfg == &e.obj->config || sel_cfg == e.cfg)
+            return true;
+    }
+    return false;
+}
+
+void refresh_interlocking_model_ui(const std::vector<std::pair<ModelObject *, ModelVolume *>> &touched)
+{
+    if (wxGetApp().plater() == nullptr)
+        return;
+    for (const auto &ov : touched) {
+        if (ov.first != nullptr)
+            wxGetApp().obj_list()->object_config_options_changed({ ov.first, ov.second });
+    }
+    for (Tab *t : { wxGetApp().get_model_tab(false), wxGetApp().get_model_tab(true), wxGetApp().get_layer_tab() }) {
+        if (auto *mt = dynamic_cast<TabPrintModel *>(t); mt != nullptr && mt->has_model_config())
+            mt->update_model_config();
+    }
+    if (wxGetApp().params_panel() != nullptr)
+        wxGetApp().params_panel()->notify_object_config_changed();
+}
+
+} // namespace
 
 static const std::vector<std::string> plate_keys = { "curr_bed_type", "skirt_start_angle", "first_layer_print_sequence", "first_layer_sequence_choice", "other_layers_print_sequence", "other_layers_sequence_choice", "print_sequence", "spiral_mode"};
 
@@ -2315,6 +2472,93 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
             project_cfg.set_key_value(opt_key, opt->clone());
     }
 
+    if (m_type == Preset::TYPE_PRINT && opt_key == "layer_interlocking_enable" &&
+        !s_interlocking_dialog_active && wxGetApp().plater() != nullptr &&
+        m_config->has("layer_interlocking_enable") && m_config->opt_bool("layer_interlocking_enable")) {
+        InterlockDialogGuard guard;
+        const InfillPattern global_pat = m_config->opt_enum<InfillPattern>("sparse_infill_pattern");
+        const std::vector<InterlockPartEntry> entries = collect_interlocking_entries(wxGetApp().plater()->model(), *m_config);
+
+        std::vector<InterlockPartEntry> conflicts;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!entries[i].participates || entries[i].pattern == global_pat)
+                continue;
+            bool has_peer = false;
+            for (size_t j = 0; j < entries.size(); ++j) {
+                if (i != j && entries[j].participates &&
+                    LayerInterlocking::material_families_compatible(entries[i].mat, entries[j].mat)) {
+                    has_peer = true;
+                    break;
+                }
+            }
+            if (has_peer)
+                conflicts.push_back(entries[i]);
+        }
+
+        if (conflicts.empty()) {
+            wxGetApp().plater()->get_notification_manager()->push_notification(
+                _u8L("Contact face interlocking enabled: participating same-material parts use matching sparse infill patterns for co-linear seam alignment (unlike rigid beam interlocking)."));
+        } else {
+            wxString list_str;
+            const size_t show_n = std::min<size_t>(5, conflicts.size());
+            for (size_t i = 0; i < show_n; ++i) {
+                list_str += wxString::Format("  • %s: %s → %s\n",
+                    from_u8(conflicts[i].display_name),
+                    infill_pattern_display_name(*m_config, conflicts[i].pattern),
+                    infill_pattern_display_name(*m_config, global_pat));
+            }
+            if (conflicts.size() > show_n)
+                list_str += wxString::Format(_L("  ...and %zu more.\n"), conflicts.size() - show_n);
+
+            const wxString msg_text = _L("Contact face interlocking relies on co-linear sparse infill alignment across same-material seams (unlike rigid beam interlocking), so participating same-material parts must share the same sparse infill pattern.\n\nConflicting parts:\n") + list_str;
+            MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES | wxNO | wxCANCEL);
+            dialog.SetButtonLabel(wxID_YES, _L("Sync to Global"));
+            dialog.SetButtonLabel(wxID_NO, _L("Opt Out Conflicting"));
+            dialog.SetButtonLabel(wxID_CANCEL, _L("Cancel"));
+            const int answer = dialog.ShowModal();
+            if (answer == wxID_YES) {
+                wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern for Contact Face Interlocking"));
+                std::vector<std::pair<ModelObject *, ModelVolume *>> touched;
+                for (const InterlockPartEntry &e : conflicts) {
+                    if (e.obj->config.has("sparse_infill_pattern")) {
+                        e.obj->config.erase("sparse_infill_pattern");
+                        e.obj->config.touch();
+                        touched.emplace_back(e.obj, nullptr);
+                    }
+                    if (e.cfg != nullptr && e.cfg->has("sparse_infill_pattern")) {
+                        e.cfg->erase("sparse_infill_pattern");
+                        e.cfg->touch();
+                        touched.emplace_back(e.obj, e.vol);
+                    }
+                }
+                refresh_interlocking_model_ui(touched);
+            } else if (answer == wxID_NO) {
+                wxGetApp().plater()->take_snapshot(std::string("Opt Out Conflicting Parts from Contact Face Interlocking"));
+                std::vector<std::pair<ModelObject *, ModelVolume *>> touched;
+                for (const InterlockPartEntry &e : conflicts) {
+                    if (e.is_layer_range || e.vol == nullptr || e.vol->is_the_only_one_part()) {
+                        e.obj->config.set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
+                        e.obj->config.touch();
+                        touched.emplace_back(e.obj, nullptr);
+                    } else {
+                        e.cfg->set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
+                        e.cfg->touch();
+                        touched.emplace_back(e.obj, e.vol);
+                    }
+                }
+                refresh_interlocking_model_ui(touched);
+            } else {
+                m_config->set_key_value("layer_interlocking_enable", new ConfigOptionBool(false));
+                reload_config();
+                update();
+                if (m_active_page)
+                    m_active_page->update_visibility(m_mode, true);
+                m_page_view->GetParent()->Layout();
+                return;
+            }
+        }
+    }
+
     update();
     if(m_active_page)
         m_active_page->update_visibility(m_mode, true);
@@ -3543,6 +3787,136 @@ void TabPrintModel::on_value_change(const std::string& opt_key, const boost::any
     }
     if (!has_key(k))
         return;
+
+    if (!s_interlocking_dialog_active && m_type != Preset::TYPE_PLATE && wxGetApp().plater() != nullptr && m_parent_tab != nullptr) {
+        const DynamicPrintConfig *global_cfg = m_parent_tab->get_config();
+        // TabPrintPart and TabPrintLayer have TabPrintObject as m_parent_tab; climb to TYPE_PRINT if needed.
+        if (auto *print_tab = dynamic_cast<TabPrint *>(wxGetApp().get_tab(Preset::TYPE_PRINT)))
+            global_cfg = print_tab->get_config();
+        const bool global_interlock_on = global_cfg != nullptr &&
+            global_cfg->has("layer_interlocking_enable") && global_cfg->opt_bool("layer_interlocking_enable");
+
+        if (global_interlock_on && k == "sparse_infill_pattern" && !m_back_to_sys && !m_object_configs.empty()) {
+            const InfillPattern new_pat = m_config->opt_enum<InfillPattern>("sparse_infill_pattern");
+            const std::vector<InterlockPartEntry> entries = collect_interlocking_entries(wxGetApp().plater()->model(), *global_cfg);
+
+            std::vector<const InterlockPartEntry *> selected_entries;
+            std::vector<const InterlockPartEntry *> conflicting_peers;
+            for (const InterlockPartEntry &e : entries) {
+                if (e.participates && entry_is_governed_by(e, m_object_configs))
+                    selected_entries.push_back(&e);
+            }
+            for (const InterlockPartEntry *sel : selected_entries) {
+                for (const InterlockPartEntry &peer : entries) {
+                    if (!peer.participates || entry_is_governed_by(peer, m_object_configs))
+                        continue;
+                    if (LayerInterlocking::material_families_compatible(sel->mat, peer.mat) && peer.pattern != new_pat)
+                        conflicting_peers.push_back(&peer);
+                }
+            }
+
+            if (!conflicting_peers.empty()) {
+                InterlockDialogGuard guard;
+                const bool can_opt_out = (dynamic_cast<const TabPrintLayer *>(this) == nullptr);
+                const wxString msg_text = GUI::format_wxstr(
+                    can_opt_out ?
+                        _L("Contact face interlocking is active: participating same-material parts must use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts, or opt this selection out of contact face interlocking?") :
+                        _L("Contact face interlocking is active: participating same-material parts must use the same sparse infill pattern for co-linear seam alignment (unlike rigid beam interlocking).\n\nApply \"%1%\" to all participating same-material parts?"),
+                    infill_pattern_display_name(*m_config, new_pat));
+                const long dlg_style = wxICON_WARNING | (can_opt_out ? (wxYES | wxNO | wxCANCEL) : (wxYES | wxCANCEL));
+                MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), dlg_style);
+                dialog.SetButtonLabel(wxID_YES, _L("Apply to All"));
+                if (can_opt_out)
+                    dialog.SetButtonLabel(wxID_NO, _L("Opt Out Part"));
+                dialog.SetButtonLabel(wxID_CANCEL, _L("Cancel"));
+                const int answer = dialog.ShowModal();
+                if (answer == wxID_YES) {
+                    wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern Across Interlocking Parts"));
+                    if (auto *print_tab = dynamic_cast<TabPrint *>(wxGetApp().get_tab(Preset::TYPE_PRINT))) {
+                        print_tab->get_config()->set_key_value("sparse_infill_pattern", new ConfigOptionEnum<InfillPattern>(new_pat));
+                        print_tab->update_dirty();
+                        print_tab->reload_config();
+                        print_tab->update();
+                    }
+                    std::vector<std::pair<ModelObject *, ModelVolume *>> touched;
+                    auto clear_override_for = [&](const InterlockPartEntry &e) {
+                        if (e.obj->config.has("sparse_infill_pattern")) {
+                            e.obj->config.erase("sparse_infill_pattern");
+                            e.obj->config.touch();
+                            touched.emplace_back(e.obj, nullptr);
+                        }
+                        if (e.cfg != nullptr && e.cfg->has("sparse_infill_pattern")) {
+                            e.cfg->erase("sparse_infill_pattern");
+                            e.cfg->touch();
+                            touched.emplace_back(e.obj, e.vol);
+                        }
+                    };
+                    for (const InterlockPartEntry *sel : selected_entries)
+                        clear_override_for(*sel);
+                    for (const InterlockPartEntry *peer : conflicting_peers)
+                        clear_override_for(*peer);
+                    m_all_keys.erase(std::remove(m_all_keys.begin(), m_all_keys.end(), k), m_all_keys.end());
+                    refresh_interlocking_model_ui(touched);
+                    wxGetApp().plater()->notify_filament_usage_changed();
+                    return;
+                } else if (can_opt_out && answer == wxID_NO) {
+                    wxGetApp().plater()->take_snapshot(std::string("Opt Out Part and Change Sparse Infill Pattern"));
+                    for (auto &cfg_kv : m_object_configs)
+                        cfg_kv.second->set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
+                    m_config->set_key_value("layer_interlocking_participate", new ConfigOptionBool(false));
+                    m_all_keys = concat(m_all_keys, { "layer_interlocking_participate" });
+                } else {
+                    update_model_config();
+                    return;
+                }
+            }
+        } else if (global_interlock_on && k == "layer_interlocking_participate" && !m_object_configs.empty()) {
+            const bool target_participate = m_back_to_sys ? true : m_config->opt_bool("layer_interlocking_participate");
+            if (target_participate) {
+                const InfillPattern global_pat = global_cfg->opt_enum<InfillPattern>("sparse_infill_pattern");
+                const std::vector<InterlockPartEntry> entries = collect_interlocking_entries(wxGetApp().plater()->model(), *global_cfg);
+                std::vector<const InterlockPartEntry *> mismatched_self;
+                for (const InterlockPartEntry &e : entries) {
+                    if (!entry_is_governed_by(e, m_object_configs) || !e.has_pattern_override || e.pattern == global_pat)
+                        continue;
+                    for (const InterlockPartEntry &peer : entries) {
+                        if (&peer != &e && !entry_is_governed_by(peer, m_object_configs) && peer.participates &&
+                            LayerInterlocking::material_families_compatible(e.mat, peer.mat)) {
+                            mismatched_self.push_back(&e);
+                            break;
+                        }
+                    }
+                }
+                if (!mismatched_self.empty()) {
+                    InterlockDialogGuard guard;
+                    const wxString msg_text = GUI::format_wxstr(
+                        _L("This selection uses a different sparse infill pattern than global (%1%). Contact face interlocking requires participating same-material parts to share the same sparse infill pattern for co-linear alignment.\n\nReset its sparse infill pattern to global and participate?"),
+                        infill_pattern_display_name(*m_config, global_pat));
+                    MessageDialog dialog(m_parent, msg_text, _L("Contact Face Interlocking"), wxICON_WARNING | wxYES | wxNO);
+                    dialog.SetButtonLabel(wxID_YES, _L("Sync & Participate"));
+                    dialog.SetButtonLabel(wxID_NO, _L("Cancel"));
+                    if (dialog.ShowModal() == wxID_YES) {
+                        wxGetApp().plater()->take_snapshot(std::string("Sync Sparse Infill Pattern to Participate in Interlocking"));
+                        for (const InterlockPartEntry *e : mismatched_self) {
+                            if (e->obj->config.has("sparse_infill_pattern"))
+                                e->obj->config.erase("sparse_infill_pattern");
+                            if (e->cfg != nullptr && e->cfg->has("sparse_infill_pattern"))
+                                e->cfg->erase("sparse_infill_pattern");
+                        }
+                        m_all_keys.erase(std::remove(m_all_keys.begin(), m_all_keys.end(), std::string("sparse_infill_pattern")), m_all_keys.end());
+                    } else {
+                        update_model_config();
+                        return;
+                    }
+                }
+            }
+        } else if (global_interlock_on && k == "interlocking_beam" && !m_back_to_sys &&
+                   m_config->has("interlocking_beam") && m_config->opt_bool("interlocking_beam")) {
+            wxGetApp().plater()->get_notification_manager()->push_notification(
+                _u8L("Beam interlocking enabled on this object: it uses rigid mechanical beams for dissimilar materials and is excluded from contact face interlocking, so its sparse infill pattern remains independent."));
+        }
+    }
+
     if (!m_object_configs.empty())
         wxGetApp().plater()->take_snapshot((boost::format("Change Option %s") % k).str());
     auto inull = std::find(m_null_keys.begin(), m_null_keys.end(), k);

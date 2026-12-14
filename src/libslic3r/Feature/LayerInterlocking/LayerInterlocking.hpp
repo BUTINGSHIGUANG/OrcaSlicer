@@ -2,6 +2,7 @@
 #define slic3r_LayerInterlocking_hpp_
 
 #include <functional>
+#include <string>
 
 #include "libslic3r.h"
 
@@ -17,6 +18,20 @@ class Print;
 // The ownership of every contact volume is exclusive, so the two objects never extrude the same
 // volume twice. The stage rewrites the slices themselves, before walls and infill are generated.
 namespace LayerInterlocking {
+
+struct MaterialClassification
+{
+    std::string family;
+    bool        is_elastomer { false };
+    bool        is_support_material { false };
+};
+
+MaterialClassification classify_filament_material(const std::string &filament_type,
+                                                  bool               is_support = false,
+                                                  bool               is_soluble = false);
+
+bool material_families_compatible(const MaterialClassification &a,
+                                  const MaterialClassification &b);
 
 // Plans and applies the interlocking overlay to every participating object of the plate.
 // Must run after PrintObject::slice() of all participating objects and before their walls are made.
