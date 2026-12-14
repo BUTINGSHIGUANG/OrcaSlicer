@@ -2120,10 +2120,26 @@ void LayerRegion::prepare_fill_surfaces()
         // Turn too small internal regions into solid regions according to the user setting
         // scaling an area requires two calls!
         double min_area = scale_(scale_(this->region().config().minimum_sparse_infill_area.value));
+        const bool is_full_infill = fabs(this->region().config().sparse_infill_density.value - 100.) < EPSILON;
+        const LayerInterlockingDelta::SilhouettePartition *part =
+            is_full_infill ? nullptr : this->layer()->layer_interlocking.find_partition(this->region().print_object_region_id());
+        const bool guard_cluster_sparse = (part != nullptr && part->combined_area_scaled2 > min_area);
+        BoundingBox part_bb;
+        if (guard_cluster_sparse)
+            part_bb = get_extents(part->combined_silhouette);
         // Turn all internal sparse infill into solid infill, if sparse_infill_density is 100%
-        for (Surface& surface : this->fill_surfaces.surfaces)
-            if (surface.surface_type == stInternal && (fabs(this->region().config().sparse_infill_density.value - 100.) < EPSILON || surface.area() <= min_area))
+        for (Surface& surface : this->fill_surfaces.surfaces) {
+            if (surface.surface_type != stInternal)
+                continue;
+            if (is_full_infill) {
                 surface.surface_type = stInternalSolid;
+            } else if (surface.area() <= min_area) {
+                if (guard_cluster_sparse && part_bb.overlap(get_extents(surface.expolygon)) &&
+                    ! intersection_ex(surface.expolygon, part->combined_silhouette).empty())
+                    continue;
+                surface.surface_type = stInternalSolid;
+            }
+        }
     }
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
