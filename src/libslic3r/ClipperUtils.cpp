@@ -488,7 +488,8 @@ int c2_exact_area_sign(const C2::Path64 &path)
         if (std::llabs(p0.x) <= kCoordGuard && std::llabs(p0.y) <= kCoordGuard) {
             bool fits = true;
             for (size_t i = 1; i < n && fits; ++i)
-                fits = std::llabs(path[i].x - p0.x) <= kMaxDelta && std::llabs(path[i].y - p0.y) <= kMaxDelta;
+                fits = std::llabs(path[i].x) <= kCoordGuard && std::llabs(path[i].y) <= kCoordGuard &&
+                       std::llabs(path[i].x - p0.x) <= kMaxDelta && std::llabs(path[i].y - p0.y) <= kMaxDelta;
             if (fits) {
                 int64_t acc = 0;
                 for (size_t i = 1; i + 1 < n; ++i) {
@@ -2903,7 +2904,7 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
     // Conflict adjacency between isolated paths that still have an area. Two paths may share one
     // ClipperOffset::Execute only when their inflated influence boxes are disjoint, so a greedy
     // colouring of this graph turns "one Execute per isolated path" into "one Execute per colour".
-    std::vector<std::vector<size_t>> conflict(n);
+    std::vector<std::vector<size_t>> conflict;
 
     if (n < 16) {
         for (size_t i = 0; i < n; ++i) {
@@ -2921,6 +2922,12 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
                 }
             }
         }
+        if (! any_isolated) {
+            co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
+            co.Execute(delta, out);
+            return true;
+        }
+        conflict.resize(n);
         for (size_t i = 0; i < n; ++i)
             if (isolate[i] && area_signs[i] > 0)
                 for (size_t j = i + 1; j < n; ++j)
@@ -2956,6 +2963,12 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
                     return true;
                 });
         }
+        if (! any_isolated) {
+            co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
+            co.Execute(delta, out);
+            return true;
+        }
+        conflict.resize(n);
         for (size_t i = 0; i < n; ++i) {
             if (! isolate[i] || area_signs[i] <= 0)
                 continue;
@@ -2977,12 +2990,6 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
         }
     }
 
-    if (! any_isolated) {
-        co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
-        co.Execute(delta, out);
-        return true;
-    }
-
     // Greedy graph colouring, largest conflict degree first.
     std::vector<size_t> coloring_order;
     coloring_order.reserve(n);
@@ -2993,14 +3000,18 @@ bool c2_offset_ccw_paths_isolated(C2::Paths64 &&paths, const std::vector<int> &a
         return conflict[a].size() > conflict[b].size();
     });
     std::vector<int> color(n, -1);
+    std::vector<int> color_stamp;
+    int              stamp       = 0;
     int              color_count = 0;
     for (size_t i : coloring_order) {
-        std::vector<uint8_t> taken(size_t(color_count) + 1, 0);
+        ++stamp;
+        if (color_stamp.size() < size_t(color_count) + 1)
+            color_stamp.resize(size_t(color_count) + 1, 0);
         for (size_t j : conflict[i])
-            if (color[j] >= 0 && size_t(color[j]) < taken.size())
-                taken[size_t(color[j])] = 1;
+            if (color[j] >= 0 && size_t(color[j]) < color_stamp.size())
+                color_stamp[size_t(color[j])] = stamp;
         int c = 0;
-        while (size_t(c) < taken.size() && taken[size_t(c)])
+        while (size_t(c) < color_stamp.size() && color_stamp[size_t(c)] == stamp)
             ++c;
         color[i] = c;
         if (c + 1 > color_count)

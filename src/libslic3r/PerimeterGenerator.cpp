@@ -2549,8 +2549,10 @@ std::vector<Polygons> PerimeterGenerator::generate_lower_polygons_series(float w
     lower_polygons_series.emplace_back(offset(*this->lower_slices, float(scale_(offset_series[0]))));
     // The last offset (0.5 * nozzle_diameter) does not depend on width; all three series share one copy
     // instead of offsetting the whole lower layer again for every series.
-    if (m_lower_slices_end_offset.empty())
+    if (!m_lower_slices_end_offset_ready) {
         m_lower_slices_end_offset = offset(*this->lower_slices, float(scale_(offset_series[1])));
+        m_lower_slices_end_offset_ready = true;
+    }
     lower_polygons_series.emplace_back(m_lower_slices_end_offset);
     return lower_polygons_series;
 }

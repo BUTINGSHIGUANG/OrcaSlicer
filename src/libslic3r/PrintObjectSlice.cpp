@@ -11,6 +11,7 @@
 #include <numeric>
 #include <sstream>
 #include <tbb/parallel_for.h>
+#include <ankerl/unordered_dense.h>
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "ElephantFootCompensation.hpp"
@@ -78,13 +79,17 @@ static std::vector<ExPolygons> slice_volume(
 {
     std::vector<ExPolygons> layers;
     if (! zs.empty()) {
-        indexed_triangle_set its = volume.mesh().its;
-        if (its.indices.size() > 0) {
+        const indexed_triangle_set *its = &volume.mesh().its;
+        indexed_triangle_set        its_flipped;
+        if (its->indices.size() > 0) {
             MeshSlicingParamsEx params2 { params };
             params2.trafo = params2.trafo * volume.get_matrix();
-            if (params2.trafo.rotation().determinant() < 0.)
-                its_flip_triangles(its);
-            layers = slice_mesh_ex(its, zs, params2, throw_on_cancel_callback);
+            if (params2.trafo.rotation().determinant() < 0.) {
+                its_flipped = *its;
+                its_flip_triangles(its_flipped);
+                its = &its_flipped;
+            }
+            layers = slice_mesh_ex(*its, zs, params2, throw_on_cancel_callback);
             throw_on_cancel_callback();
         }
     }
@@ -395,6 +400,7 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
                 };
 
                 std::vector<RegionSlice> temp_slices;
+                std::vector<BoundingBox> slice_bboxes;
                 for (size_t zs_complex_idx = range.begin(); zs_complex_idx < range.end(); ++ zs_complex_idx) {
                     auto [z_idx, z] = zs_complex[zs_complex_idx];
                     it_layer_range = layer_range_next(print_object_regions.layer_ranges, it_layer_range, z);
@@ -409,6 +415,62 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
                             temp_slices.push_back({ std::move(slices->slices[z_idx]), volume_region.region ? volume_region.region->print_object_region_id() : -1, volume_region.model_volume->id() });
                         }
                     }
+
+                    bool has_modifier     = false;
+                    int  n_model_parts    = 0;
+                    int  single_region_id = -1;
+                    bool single_region    = true;
+                    for (int idx_region = 0; idx_region < int(layer_range.volume_regions.size()); ++ idx_region) {
+                        if (temp_slices[idx_region].expolygons.empty())
+                            continue;
+                        const ModelVolume *mv = layer_range.volume_regions[idx_region].model_volume;
+                        if (mv->is_modifier())
+                            has_modifier = true;
+                        else if (mv->is_model_part()) {
+                            ++ n_model_parts;
+                            const int region_id = temp_slices[idx_region].region_id;
+                            if (single_region_id == -1)
+                                single_region_id = region_id;
+                            else if (single_region_id != region_id)
+                                single_region = false;
+                        }
+                    }
+
+                    // Fast path for multi-part single-region layers without modifiers: same-region parts
+                    // are unioned below anyway, so pairwise diff_ex between them is a no-op; only
+                    // negative volumes still subtract from preceding parts in order.
+                    if (! has_modifier && clip_multipart_objects && n_model_parts >= 2 && single_region && single_region_id >= 0) {
+                        ExPolygons parts;
+                        int        n_appended = 0;
+                        for (int idx_region = 0; idx_region < int(layer_range.volume_regions.size()); ++ idx_region) {
+                            if (temp_slices[idx_region].expolygons.empty())
+                                continue;
+                            const PrintObjectRegions::VolumeRegion &region = layer_range.volume_regions[idx_region];
+                            if (region.model_volume->is_negative_volume()) {
+                                if (! parts.empty())
+                                    parts = diff_ex(parts, temp_slices[idx_region].expolygons);
+                                continue;
+                            }
+                            if (! region.model_volume->is_model_part())
+                                continue;
+                            if (parts.empty())
+                                parts = std::move(temp_slices[idx_region].expolygons);
+                            else
+                                append(parts, std::move(temp_slices[idx_region].expolygons));
+                            ++ n_appended;
+                        }
+                        if (n_appended > 1)
+                            parts = closing_ex(parts, float(scale_(EPSILON)));
+                        slices_by_region[single_region_id][z_idx] = std::move(parts);
+                        throw_on_cancel_callback();
+                        continue;
+                    }
+
+                    slice_bboxes.assign(temp_slices.size(), BoundingBox());
+                    for (size_t i = 0; i < temp_slices.size(); ++ i)
+                        if (! temp_slices[i].expolygons.empty())
+                            slice_bboxes[i] = get_extents(temp_slices[i].expolygons);
+
                     for (int idx_region = 0; idx_region < int(layer_range.volume_regions.size()); ++ idx_region)
                         if (! temp_slices[idx_region].expolygons.empty()) {
                             const PrintObjectRegions::VolumeRegion &region = layer_range.volume_regions[idx_region];
@@ -446,12 +508,20 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
                                         if (ts.region_id >= 0 && !ts.expolygons.empty())
                                             region_area_map[ts.region_id] += area(ts.expolygons);
                                     }
+                                const bool current_is_negative = region.model_volume->is_negative_volume();
                                 for (int idx_region2 = 0; idx_region2 < idx_region; ++ idx_region2)
                                     if (! temp_slices[idx_region2].expolygons.empty()) {
+                                        if (temp_slices[idx_region].expolygons.empty())
+                                            break;
                                         // Skip trim_overlap for now, because it slow down the performace so much for some special cases
                                         const PrintObjectRegions::VolumeRegion& region2 = layer_range.volume_regions[idx_region2];
                                         if (!region2.model_volume->is_negative_volume() && overlap_in_xy(*region.bbox, *region2.bbox)) {
-                                            if (region.model_volume->is_negative_volume()) {
+                                            if (! has_modifier && ! current_is_negative && region2.model_volume->is_model_part() &&
+                                                temp_slices[idx_region].region_id == temp_slices[idx_region2].region_id)
+                                                continue;
+                                            if (! slice_bboxes[idx_region].overlap(slice_bboxes[idx_region2]))
+                                                continue;
+                                            if (current_is_negative) {
                                                 // Negative volume: always subtract with diff_ex
                                                 temp_slices[idx_region2].expolygons = diff_ex(temp_slices[idx_region2].expolygons, temp_slices[idx_region].expolygons);
                                             } else if (region.region && region2.region && region.region->print_object_region_id() != region2.region->print_object_region_id()) {
@@ -525,7 +595,8 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
 // overlap, so the Clipper test only runs for nearby layers. A parallel_for per volume pair costs more
 // in thread wake-ups than this scan.
 static bool doesVolumeIntersect(const VolumeSlices &vs1, const std::vector<BoundingBox> &bboxes1,
-                                const VolumeSlices &vs2, const std::vector<BoundingBox> &bboxes2)
+                                const VolumeSlices &vs2, const std::vector<BoundingBox> &bboxes2,
+                                int lo, int hi)
 {
     if (vs1.volume_id == vs2.volume_id) return true;
     // two volumes in the same object should have same number of layers, otherwise the slicing is incorrect.
@@ -533,13 +604,16 @@ static bool doesVolumeIntersect(const VolumeSlices &vs1, const std::vector<Bound
 
     const auto &vs1s = vs1.slices;
     const auto &vs2s = vs2.slices;
-    auto layers_overlap = [&](size_t i, size_t j) {
+    const int n_layers = int(vs1s.size());
+    const int scan_lo  = std::max(0, lo);
+    const int scan_hi  = std::min(n_layers - 1, hi);
+    auto layers_overlap = [&](int i, int j) {
         return bboxes1[i].defined && bboxes2[j].defined && bboxes1[i].overlap(bboxes2[j]) && overlaps(vs1s[i], vs2s[j]);
     };
-    for (size_t i = 0; i < vs1s.size(); ++i) {
+    for (int i = scan_lo; i <= scan_hi; ++i) {
         if (vs1s[i].empty()) continue;
         if (layers_overlap(i, i) ||
-            (i + 1 < vs2s.size() && layers_overlap(i, i + 1)) ||
+            (i + 1 < n_layers && layers_overlap(i, i + 1)) ||
             (i > 0 && layers_overlap(i, i - 1)))
             return true;
     }
@@ -549,102 +623,146 @@ static bool doesVolumeIntersect(const VolumeSlices &vs1, const std::vector<Bound
 //BBS: grouping the volumes of an object according to their connection relationship
 bool groupingVolumes(std::vector<VolumeSlices> objSliceByVolume, std::vector<groupedVolumeSlices>& groups, double resolution, int firstLayerReplacedBy)
 {
-    std::vector<int> groupIndex(objSliceByVolume.size(), -1);
+    const int n = int(objSliceByVolume.size());
     double offsetValue = 0.05 / SCALING_FACTOR;
 
-    std::vector<std::vector<int>> osvIndex;
-    for (int i = 0; i != objSliceByVolume.size(); ++i) {
-        for (int j = 0; j != objSliceByVolume[i].slices.size(); ++j) {
-            osvIndex.push_back({ i,j });
-        }
+    size_t total_slices = 0;
+    for (const auto &vs : objSliceByVolume)
+        total_slices += vs.slices.size();
+    std::vector<std::pair<int, int>> osvIndex;
+    osvIndex.reserve(total_slices);
+    for (int i = 0; i < n; ++i) {
+        const int nl = int(objSliceByVolume[i].slices.size());
+        for (int j = 0; j < nl; ++j)
+            osvIndex.emplace_back(i, j);
     }
 
-    tbb::parallel_for(tbb::blocked_range<int>(0, osvIndex.size()),
-        [&osvIndex, &objSliceByVolume, &offsetValue, &resolution](const tbb::blocked_range<int>& range) {
-            for (auto k = range.begin(); k != range.end(); ++k) {
-                for (ExPolygon& poly_ex : objSliceByVolume[osvIndex[k][0]].slices[osvIndex[k][1]])
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, osvIndex.size()),
+        [&osvIndex, &objSliceByVolume, &resolution](const tbb::blocked_range<size_t>& range) {
+            for (size_t k = range.begin(); k != range.end(); ++k) {
+                for (ExPolygon& poly_ex : objSliceByVolume[osvIndex[k].first].slices[osvIndex[k].second])
                     poly_ex.douglas_peucker(resolution);
             }
         });
 
-    tbb::parallel_for(tbb::blocked_range<int>(0, osvIndex.size()),
-        [&osvIndex, &objSliceByVolume,&offsetValue, &resolution](const tbb::blocked_range<int>& range) {
-            for (auto k = range.begin(); k != range.end(); ++k) {
-                objSliceByVolume[osvIndex[k][0]].slices[osvIndex[k][1]] = offset_ex(objSliceByVolume[osvIndex[k][0]].slices[osvIndex[k][1]], offsetValue);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, osvIndex.size()),
+        [&osvIndex, &objSliceByVolume, &offsetValue](const tbb::blocked_range<size_t>& range) {
+            for (size_t k = range.begin(); k != range.end(); ++k) {
+                auto &sl = objSliceByVolume[osvIndex[k].first].slices[osvIndex[k].second];
+                sl = offset_ex(sl, offsetValue);
             }
         });
 
     // Extents of each volume's offset slices per layer, for the prefilter in doesVolumeIntersect().
-    std::vector<std::vector<BoundingBox>> bboxes(objSliceByVolume.size());
-    for (size_t i = 0; i < objSliceByVolume.size(); ++i)
+    std::vector<std::vector<BoundingBox>> bboxes(n);
+    for (int i = 0; i < n; ++i)
         bboxes[i].resize(objSliceByVolume[i].slices.size());
-    tbb::parallel_for(tbb::blocked_range<int>(0, osvIndex.size()),
-        [&osvIndex, &objSliceByVolume, &bboxes](const tbb::blocked_range<int>& range) {
-            for (auto k = range.begin(); k != range.end(); ++k)
-                bboxes[osvIndex[k][0]][osvIndex[k][1]] = get_extents(objSliceByVolume[osvIndex[k][0]].slices[osvIndex[k][1]]);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, osvIndex.size()),
+        [&osvIndex, &objSliceByVolume, &bboxes](const tbb::blocked_range<size_t>& range) {
+            for (size_t k = range.begin(); k != range.end(); ++k) {
+                const int vi = osvIndex[k].first;
+                const int li = osvIndex[k].second;
+                bboxes[vi][li] = get_extents(objSliceByVolume[vi].slices[li]);
+            }
         });
 
-    for (int i = 0; i != objSliceByVolume.size(); ++i) {
-        if (groupIndex[i] < 0) {
-            groupIndex[i] = i;
+    std::vector<BoundingBox> vol_bboxes(n);
+    std::vector<int>         layer_lo(n, 0);
+    std::vector<int>         layer_hi(n, -1);
+    for (int i = 0; i < n; ++i) {
+        const int nl = int(bboxes[i].size());
+        int lo = nl;
+        int hi = -1;
+        BoundingBox vb;
+        for (int l = 0; l < nl; ++l) {
+            if (! bboxes[i][l].defined)
+                continue;
+            vb.merge(bboxes[i][l]);
+            if (l < lo) lo = l;
+            if (l > hi) hi = l;
         }
-        for (int j = i + 1; j != objSliceByVolume.size(); ++j) {
-            if (doesVolumeIntersect(objSliceByVolume[i], bboxes[i], objSliceByVolume[j], bboxes[j])) {
-                if (groupIndex[j] < 0) groupIndex[j] = groupIndex[i];
-                if (groupIndex[j] != groupIndex[i]) {
-                    int retain = std::min(groupIndex[i], groupIndex[j]);
-                    int cover = std::max(groupIndex[i], groupIndex[j]);
-                    for (int k = 0; k != objSliceByVolume.size(); ++k) {
-                        if (groupIndex[k] == cover) groupIndex[k] = retain;
-                    }
-                }
-            }
-
-        }
+        vol_bboxes[i] = vb;
+        layer_lo[i]   = lo;
+        layer_hi[i]   = hi;
     }
 
-    std::vector<int> groupVector{};
-    for (int gi : groupIndex) {
-        bool exist = false;
-        for (int gv : groupVector) {
-            if (gv == gi) {
-                exist = true;
-                break;
-            }
+    // Disjoint-set union keeping the minimum volume index as component root so groupId and
+    // ordering match the original grouping loop verbatim.
+    std::vector<int> parent(n);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find_root = [&parent](int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
         }
-        if (!exist) groupVector.push_back(gi);
+        return x;
+    };
+    auto unite = [&parent, &find_root](int a, int b) {
+        a = find_root(a);
+        b = find_root(b);
+        if (a != b) {
+            if (a > b) std::swap(a, b);
+            parent[b] = a;
+        }
+    };
+
+    for (int i = 0; i < n; ++i) {
+        if (! vol_bboxes[i].defined)
+            continue;
+        for (int j = i + 1; j < n; ++j) {
+            if (find_root(i) == find_root(j))
+                continue;
+            if (! vol_bboxes[j].defined || ! vol_bboxes[i].overlap(vol_bboxes[j]))
+                continue;
+            if (layer_hi[i] < layer_lo[j] - 1 || layer_hi[j] < layer_lo[i] - 1)
+                continue;
+            const int overlap_lo = std::max(layer_lo[i], layer_lo[j] - 1);
+            const int overlap_hi = std::min(layer_hi[i], layer_hi[j] + 1);
+            if (doesVolumeIntersect(objSliceByVolume[i], bboxes[i], objSliceByVolume[j], bboxes[j], overlap_lo, overlap_hi))
+                unite(i, j);
+        }
     }
 
     // group volumes and their slices according to the grouping Vector
     groups.clear();
-
-    for (int gv : groupVector) {
-        groupedVolumeSlices gvs;
-        gvs.groupId = gv;
-        for (int i = 0; i != objSliceByVolume.size(); ++i) {
-            if (groupIndex[i] == gv) {
-                gvs.volume_ids.push_back(objSliceByVolume[i].volume_id);
-                append(gvs.slices, objSliceByVolume[i].slices[firstLayerReplacedBy]);
-            }
+    groups.reserve(n);
+    std::vector<int> root_to_group(n, -1);
+    for (int i = 0; i < n; ++i) {
+        const int root = find_root(i);
+        int gidx = root_to_group[root];
+        if (gidx < 0) {
+            gidx = int(groups.size());
+            root_to_group[root] = gidx;
+            groupedVolumeSlices gvs;
+            gvs.groupId = root;
+            groups.emplace_back(std::move(gvs));
         }
+        groups[gidx].volume_ids.push_back(objSliceByVolume[i].volume_id);
+        if (firstLayerReplacedBy >= 0 && firstLayerReplacedBy < int(objSliceByVolume[i].slices.size()))
+            append(groups[gidx].slices, objSliceByVolume[i].slices[firstLayerReplacedBy]);
+    }
 
+    for (groupedVolumeSlices &gvs : groups) {
         // the slices of a group should be unioned
         gvs.slices = offset_ex(union_ex(gvs.slices), -offsetValue);
         for (ExPolygon& poly_ex : gvs.slices)
             poly_ex.douglas_peucker(resolution);
-
-        groups.push_back(gvs);
     }
     return true;
 }
 
 //BBS: filter the members of "objSliceByVolume" such that only "model_part" are included
 std::vector<VolumeSlices> findPartVolumes(const std::vector<VolumeSlices>& objSliceByVolume, ModelVolumePtrs model_volumes) {
+    ankerl::unordered_dense::set<size_t> part_ids;
+    part_ids.reserve(model_volumes.size());
+    for (const auto& mv : model_volumes)
+        if (mv->is_model_part())
+            part_ids.insert(mv->id().id);
     std::vector<VolumeSlices> outPut;
+    outPut.reserve(objSliceByVolume.size());
     for (const auto& vs : objSliceByVolume) {
-        for (const auto& mv : model_volumes) {
-            if (vs.volume_id == mv->id() && mv->is_model_part()) outPut.push_back(vs);
-        }
+        if (part_ids.count(vs.volume_id.id))
+            outPut.push_back(vs);
     }
     return outPut;
 }

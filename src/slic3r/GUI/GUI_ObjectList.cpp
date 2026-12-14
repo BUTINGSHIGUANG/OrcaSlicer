@@ -3233,13 +3233,12 @@ namespace {
 // shared_ptr, so the worker thread never touches ModelObject data.
 struct MeshBooleanJobData
 {
-    std::vector<csg::CSGPart>                                parts;
-    std::vector<std::shared_ptr<const indexed_triangle_set>> owned_meshes;
-    std::vector<Transform3d>                                 instance_matrices;
-    TriangleMesh                                             mesh;
-    bool                                                     failed = false;
-    int                                                      fail_reason = -1;
-    std::string                                              fail_part;
+    std::vector<csg::CSGPart> parts;
+    std::vector<Transform3d>  instance_matrices;
+    TriangleMesh              mesh;
+    bool                      failed = false;
+    int                       fail_reason = -1;
+    std::string               fail_part;
 };
 
 } // namespace
@@ -3278,13 +3277,9 @@ void ObjectList::boolean()
     auto data = std::make_shared<MeshBooleanJobData>();
     csg::model_to_csgmesh(*object, Transform3d::Identity(), std::back_inserter(data->parts),
                           csg::mpartsPositive | csg::mpartsNegative);
-    data->owned_meshes.reserve(data->parts.size());
     for (csg::CSGPart &part : data->parts)
-        if (const indexed_triangle_set *mesh = csg::get_mesh(part)) {
-            auto owned = std::make_shared<const indexed_triangle_set>(*mesh);
-            part.its_ptr = owned;
-            data->owned_meshes.emplace_back(std::move(owned));
-        }
+        if (const indexed_triangle_set *mesh = csg::get_mesh(part))
+            part.its_ptr = std::make_shared<const indexed_triangle_set>(*mesh);
     for (const ModelInstance *instance : object->instances)
         data->instance_matrices.emplace_back(instance->get_matrix());
 
@@ -3342,7 +3337,7 @@ void ObjectList::boolean()
             if (canceled || eptr || data->mesh.empty()) {
                 if (!canceled && data->failed)
                     wxGetApp().notification_manager()->push_plater_error_notification(
-                        _u8L("Unable to perform boolean operation on model meshes. Only positive parts will be kept. "
+                        _u8L("Unable to perform boolean operation on model meshes. No valid geometry was produced. "
                              "You may fix the meshes and try again."));
                 return;
             }
@@ -3391,8 +3386,8 @@ void ObjectList::boolean()
             if (keep_painting) {
                 for (const auto &[saved_painting, volume_matrix] : saved_paintings) {
                     if (saved_painting) {
-                        for (const ModelInstance *i : object->instances) {
-                            const Transform3d target_to_source = (i->get_matrix() * volume_matrix).inverse();
+                        for (const Transform3d &instance_matrix : data->instance_matrices) {
+                            const Transform3d target_to_source = (instance_matrix * volume_matrix).inverse();
                             new_volume->restore_painting_on_centered_result(saved_painting, target_to_source, true);
                         }
                     }
@@ -4267,12 +4262,14 @@ void ObjectList::delete_object_from_list(const size_t obj_idx, bool call_selecti
     // The item is removed and the selection cleared, but the caller will refresh the UI state
     // itself (e.g. apply_cut_object_to_model loads the replacement objects right afterwards, which
     // triggers part_selection_changed() again).
-    m_prevent_list_events      = true;
+    const bool prev_prevent_events = m_prevent_list_events;
+    const bool prev_prevent_manip  = m_prevent_list_manipulation;
+    m_prevent_list_events       = true;
     m_prevent_list_manipulation = true;
     UnselectAll();
     m_objects_model->Delete(m_objects_model->GetItemById(obj_idx));
-    m_prevent_list_manipulation = false;
-    m_prevent_list_events      = false;
+    m_prevent_list_manipulation = prev_prevent_manip;
+    m_prevent_list_events       = prev_prevent_events;
 }
 
 void ObjectList::delete_volume_from_list(const size_t obj_idx, const size_t vol_idx)
