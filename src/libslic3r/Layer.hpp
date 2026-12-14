@@ -2,6 +2,7 @@
 #define slic3r_Layer_hpp_
 
 #include "libslic3r.h"
+#include <optional>
 #include "BoundingBox.hpp"
 #include "Flow.hpp"
 #include "SurfaceCollection.hpp"
@@ -68,6 +69,11 @@ public:
     // (this collection contains only ExtrusionEntityCollection objects)
     ExtrusionEntityCollection   perimeters;
 
+    // The perimeters of this region without the areas that Local-Z passes hold back on this layer
+    // (SubLayerPlan::held_back_masks), for the passes that hold them back. Same structure as perimeters.
+    // Disengaged if the region is unchanged. A generated set may legitimately contain no walls.
+    std::optional<ExtrusionEntityCollection> local_z_alt_perimeters;
+
     // ordered collection of extrusion paths to fill surfaces
     // (this collection contains only ExtrusionEntityCollection objects)
     ExtrusionEntityCollection   fills;
@@ -101,7 +107,12 @@ public:
     bool    has_extrusions() const { return ! this->perimeters.entities.empty() || ! this->fills.entities.empty(); }
     //BBS
     void    simplify_infill_extrusion_entity() { simplify_entity_collection(&fills); }
-    void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
+    void    simplify_wall_extrusion_entity()
+    {
+        simplify_entity_collection(&perimeters);
+        if (local_z_alt_perimeters)
+            simplify_entity_collection(&*local_z_alt_perimeters);
+    }
     // Region slices extended by the interlocking material of the neighbouring body. Computed on
     // request: the layers are processed by several threads, so nothing may be cached here lazily.
     ExPolygons slices_with_corridor() const;
@@ -490,6 +501,13 @@ public:
 
     // for tree supports
     ExPolygons base_areas;
+
+    // Support top interface speed split (horizontal contact groups only): per layer
+    // side channel metadata - the roof areas that originate from a horizontal
+    // (bed-parallel) model underside. Recorded without touching the roof geometry,
+    // the area groups or the fills; consumed by the post-generation classification
+    // pass in TreeSupport::generate_toolpaths().
+    ExPolygons flat_split_roof_source_areas;
 
 
     // Is there any valid extrusion assigned to this LayerRegion?
